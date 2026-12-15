@@ -1,189 +1,908 @@
-import { ScrollView } from "std-widgets.slint";
+import { ScrollView, Palette } from "std-widgets.slint";
+
+export enum SessionState { empty, running, done, cancelled, failed }
 
 export struct Segment {
-    speaker: string,
-    initial: string,
-    tint: color,
+    // 화자 라벨 ("1", "2", ...). 이름을 바꿀 때 쓴다.
+    key: string,
+    speaker: int,
+    name: string,
     time: string,
     text: string,
 }
 
 export struct Meeting {
+    // 비어 있지 않으면 이 행 위에 그룹 머리글을 그린다.
+    section: string,
     title: string,
     meta: string,
+    // 지금 녹음 중인 회의. meta 대신 녹음 상태를 보여 준다.
+    live: bool,
+    // 녹음·받아쓰기가 진행 중이면 삭제할 수 없다.
+    running: bool,
 }
 
-global Theme {
-    out property <color> bg: #0b0b10;
-    out property <color> sidebar: #101016;
-    out property <color> surface: #16161e;
-    out property <color> surface-hi: #1e1e28;
-    out property <color> border: #262632;
-    out property <color> text: #ececf1;
-    out property <color> text-body: #cfcfd8;
-    out property <color> muted: #85859a;
-    out property <color> accent: #7c5cff;
-    out property <color> accent-2: #4f8bff;
-    out property <color> rec: #ff4d5e;
+// 한 사람이 말한 구간. start/len 은 전체 경과 시간 대비 비율(0..1).
+export struct TrackPart {
+    start: float,
+    len: float,
 }
 
-component Avatar inherits Rectangle {
-    in property <string> initial;
-    in property <color> tint;
-    width: 34px;
-    height: 34px;
-    border-radius: self.width / 2;
-    background: tint.with-alpha(0.18);
+// 화자 한 명의 트랙.
+export struct Track {
+    key: string,
+    speaker: int,
+    name: string,
+    share: string,
+    speaking: bool,
+    parts: [TrackPart],
+}
+
+// 색은 사람(화자)과 녹음등에만 쓴다. 나머지는 무채색.
+// 모든 텍스트 쌍은 4.5:1 이상 (apple-design scripts/contrast.mjs 로 계산).
+export global Theme {
+    in-out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    // 시스템 설정의 '대비 증가'. 앱이 켜져 있는 동안 바뀌어도 따라간다 (accessibility.md).
+    in-out property <bool> high-contrast: false;
+
+    out property <color> bg: dark ? #1e1e20 : #ffffff;
+    out property <color> sidebar: dark ? #252528 : #f4f4f5;
+    out property <color> live: dark ? #29292c : #f4f4f6;
+    out property <color> label: dark ? #f2f2f7 : #1d1d1f;                  // 14.9 / 16.8:1
+    out property <color> secondary: high-contrast ? (dark ? #d1d1d6 : #48484d) : dark ? #a1a1a8 : #6a6a6f;              // sidebar·live 위에서 5.6 / 4.9:1 이상
+    out property <color> secondary-on-selection: high-contrast ? (dark ? #d8d8dd : #3f3f44) : dark ? #b0b0b7 : #5c5c61; // 5.3 / 5.2:1
+    out property <color> separator: high-contrast ? (dark ? #7c7c80 : #8e8e93) : dark ? #38383a : #e5e5e7;
+    out property <color> selection: high-contrast ? (dark ? #4c4c52 : #d1d1d6) : dark ? #3a3a3e : #e3e3e6;
+    out property <color> control: dark ? #343438 : #ededf0;                // label 11.1 / 14.4:1
+    out property <color> control-hover: dark ? #3e3e43 : #e2e2e6;
+    out property <color> track: high-contrast ? (dark ? #6a6a6f : #a1a1a6) : dark ? #343438 : #e5e5e7;
+    out property <color> rec: dark ? #ff6155 : #c8281c;                    // 5.6 / 5.6:1, float 위에서 4.6 / 5.6:1
+    out property <color> rec-fill: dark ? #d7362a : #c8281c;               // 흰 글자 4.7 / 5.6:1
+    out property <color> float: dark ? #2e2e32 : #ffffff;                  // 떠 있는 녹음 컨트롤러의 면
+    out property <color> float-border: high-contrast ? (dark ? #8e8e93 : #6e6e73) : dark ? #48484c : #dcdce0;
+    out property <color> focus: dark ? #4a9dff : #0a66d6;                  // 편집 중인 입력칸 테두리
+
+    public pure function speaker(i: int) -> color {
+        if (Math.mod(i, 4) == 0) {
+            return dark ? #a3a7ff : #4a4fc4; // indigo, live 위에서 6.6 / 6.0:1
+        }
+        if (Math.mod(i, 4) == 1) {
+            return dark ? #5bd0be : #0b7566; // teal 7.7 / 5.1:1
+        }
+        if (Math.mod(i, 4) == 2) {
+            return dark ? #f2ae5e : #9a5200; // amber 7.6 / 5.3:1
+        }
+        return dark ? #f08ac4 : #ae2d78;     // magenta 6.3 / 5.6:1
+    }
+}
+
+component Dot inherits VerticalLayout {
+    in property <color> color;
+    in property <length> size: 8px;
+    alignment: center;
+    Rectangle {
+        width: size;
+        height: size;
+        border-radius: size / 2;
+        background: color;
+    }
+}
+
+// 그 자리에서 이름을 고치는 입력칸. Enter 나 다른 곳 클릭으로 확정, Esc 로 취소.
+component InlineEdit inherits Rectangle {
+    in property <string> text;
+    in property <length> font-size: 13px;
+    in property <int> font-weight: 400;
+    in property <color> text-color: Theme.label;
+    callback commit(string);
+    callback cancel();
+    // 확정/취소가 한 번만 일어나게 한다 (Enter 뒤 포커스 잃음 등).
+    property <bool> done;
+    height: input.preferred-height + 8px;
+    border-radius: 5px;
+    background: Theme.bg;
+    border-width: 2px;
+    border-color: Theme.focus;
+
+    FocusScope {
+        capture-key-pressed(event) => {
+            if (event.text == Key.Escape) {
+                if (!root.done) {
+                    root.done = true;
+                    root.cancel();
+                }
+                return accept;
+            }
+            reject
+        }
+
+        input := TextInput {
+            x: 6px;
+            width: parent.width - 12px;
+            vertical-alignment: center;
+            text: root.text;
+            color: root.text-color;
+            font-size: root.font-size;
+            font-weight: root.font-weight;
+            single-line: true;
+            accepted => {
+                if (!root.done) {
+                    root.done = true;
+                    root.commit(self.text);
+                }
+            }
+            changed has-focus => {
+                if (!self.has-focus && !root.done) {
+                    root.done = true;
+                    root.commit(self.text);
+                }
+            }
+            init => {
+                self.focus();
+                self.select-all();
+            }
+        }
+    }
+}
+
+// 사이드바 맨 위의 + 버튼. 누르면 녹음하기 / 녹음 파일 가져오기 메뉴를 연다.
+// 받아쓰는 중에는 새로 시작할 수 없어 흐리게 둔다.
+component AddButton inherits Rectangle {
+    in property <bool> enabled: true;
+    callback new-recording();
+    callback import-file();
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    background: !enabled ? transparent : t.pressed ? Theme.control-hover : t.has-hover ? Theme.control : transparent;
+    opacity: enabled ? 1 : 0.45;
+    accessible-role: button;
+    accessible-label: "새로 만들기";
+    accessible-enabled: enabled;
+    accessible-action-default => {
+        if (enabled) {
+            menu.show({ x: 0, y: self.height + 4px });
+        }
+    }
+
+    Rectangle {
+        width: 12px;
+        height: 1.5px;
+        background: Theme.label;
+    }
+    Rectangle {
+        width: 1.5px;
+        height: 12px;
+        background: Theme.label;
+    }
+
+    t := TouchArea {
+        enabled: root.enabled;
+        clicked => {
+            menu.show({ x: 0, y: root.height + 4px });
+        }
+    }
+
+    menu := ContextMenuArea {
+        enabled: root.enabled;
+        Menu {
+            MenuItem {
+                title: "녹음하기";
+                activated => {
+                    root.new-recording();
+                }
+            }
+            MenuItem {
+                title: "녹음 파일 가져오기";
+                activated => {
+                    root.import-file();
+                }
+            }
+        }
+    }
+}
+
+component Sidebar inherits Rectangle {
+    in property <[Meeting]> meetings;
+    in property <bool> recording;
+    // 받아쓰는 중인 회의가 있으면 새로 시작하지 않는다.
+    in property <bool> busy;
+    in-out property <int> selected;
+    callback rename(int, string);
+    callback delete(int);
+    callback new-recording();
+    callback import-file();
+    // 이름을 고치고 나면 키보드 포커스를 목록으로 돌려준다.
+    callback edit-done();
+    // 이름을 고치는 중인 행. 메뉴 막대·Return 으로도 열린다.
+    in-out property <int> editing: -1;
+    background: Theme.sidebar;
+
+    VerticalLayout {
+        padding: 10px;
+        alignment: start;
+
+        // 중요한 동작은 사이드바 아래가 아니라 위에 둔다 (sidebars.md › Desktop).
+        HorizontalLayout {
+            alignment: end;
+            padding-bottom: 4px;
+            AddButton {
+                enabled: !busy;
+                new-recording => {
+                    root.new-recording();
+                }
+                import-file => {
+                    root.import-file();
+                }
+            }
+        }
+
+        for m[i] in meetings: VerticalLayout {
+            if m.section != "": HorizontalLayout {
+                padding-left: 10px;
+                height: 30px;
+                Text {
+                    text: m.section;
+                    color: Theme.secondary;
+                    font-size: 11px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+            }
+
+            Rectangle {
+                property <color> meta-color: i == selected ? Theme.secondary-on-selection : Theme.secondary;
+                height: 46px;
+                border-radius: 8px;
+                background: i == selected ? Theme.selection : touch.has-hover ? Theme.control.with-alpha(0.6) : transparent;
+
+                touch := TouchArea {
+                    clicked => {
+                        selected = i;
+                    }
+                    double-clicked => {
+                        editing = i;
+                    }
+                }
+
+                ContextMenuArea {
+                    Menu {
+                        MenuItem {
+                            title: "이름 변경";
+                            activated => {
+                                selected = i;
+                                editing = i;
+                            }
+                        }
+                        // 쓸 수 없는 항목은 흐리게 두지 않고 숨긴다 (context-menus.md).
+                        if !m.running: MenuSeparator { }
+                        if !m.running: MenuItem {
+                            title: "삭제";
+                            activated => {
+                                selected = i;
+                                root.delete(i);
+                            }
+                        }
+                    }
+                }
+
+                VerticalLayout {
+                    padding-left: 10px;
+                    padding-right: 10px;
+                    alignment: center;
+                    spacing: 2px;
+                    if editing != i: Text {
+                        text: m.title;
+                        color: Theme.label;
+                        font-size: 13px;
+                        font-weight: i == selected ? 600 : 400;
+                        overflow: elide;
+                    }
+                    if editing == i: InlineEdit {
+                        text: m.title;
+                        font-weight: 600;
+                        commit(text) => {
+                            editing = -1;
+                            root.rename(i, text);
+                            root.edit-done();
+                        }
+                        cancel => {
+                            editing = -1;
+                            root.edit-done();
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 5px;
+                        alignment: start;
+                        if m.live && recording: Dot {
+                            color: Theme.rec;
+                            size: 6px;
+                        }
+                        Text {
+                            text: !m.live ? m.meta : recording ? "녹음 중" : "일시 정지됨";
+                            color: meta-color;
+                            font-size: 11px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 아이콘만 있는 원형 버튼. 녹음 중에는 일시 정지(반전 채움), 멈췄을 때는 이어서 녹음(빨강 채움).
+// 글자가 없으므로 이름은 accessible-label 로 전한다.
+component RecordButton inherits Rectangle {
+    in property <bool> recording;
+    callback clicked();
+    property <color> fill: recording ? Theme.label : Theme.rec-fill;
+    property <color> ink: recording ? Theme.bg : white;
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: t.pressed ? fill.mix(Theme.bg, 0.75) : t.has-hover ? fill.mix(Theme.bg, 0.88) : fill;
+    accessible-role: button;
+    accessible-label: recording ? "일시 정지" : "이어서 녹음";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    if recording: HorizontalLayout {
+        alignment: center;
+        spacing: 4px;
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 4px;
+                height: 13px;
+                border-radius: 1px;
+                background: ink;
+            }
+        }
+
+        VerticalLayout {
+            alignment: center;
+            Rectangle {
+                width: 4px;
+                height: 13px;
+                border-radius: 1px;
+                background: ink;
+            }
+        }
+    }
+    if !recording: Rectangle {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: 13px;
+        height: 13px;
+        border-radius: 6.5px;
+        background: ink;
+    }
+
+    t := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 녹음·받아쓰기를 끝내는 정지 버튼. 글자가 없으므로 이름은 accessible-label 로 전한다.
+component StopButton inherits Rectangle {
+    callback clicked();
+    width: 36px;
+    height: 36px;
+    border-radius: 18px;
+    background: t.pressed ? Theme.label.mix(Theme.bg, 0.75) : t.has-hover ? Theme.label.mix(Theme.bg, 0.88) : Theme.label;
+    accessible-role: button;
+    accessible-label: "끝내기";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    Rectangle {
+        width: 12px;
+        height: 12px;
+        border-radius: 2px;
+        background: Theme.bg;
+    }
+
+    t := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 오른쪽 아래에 떠 있는 녹음 시작 버튼.
+component RecordStartButton inherits Rectangle {
+    callback clicked();
+    height: 40px;
+    width: row.preferred-width;
+    border-radius: 20px;
+    background: t.pressed ? Theme.float.mix(Theme.control-hover, 0.4) : t.has-hover ? Theme.control-hover : Theme.float;
     border-width: 1px;
-    border-color: tint.with-alpha(0.45);
-    Text {
-        text: initial;
-        color: tint;
-        font-size: 14px;
-        font-weight: 700;
+    border-color: Theme.float-border;
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: Theme.dark ? #00000080 : #00000026;
+    accessible-role: button;
+    accessible-label: "녹음하기";
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    row := HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 18px;
+        spacing: 8px;
+        Dot {
+            color: Theme.rec;
+            size: 12px;
+        }
+        Text {
+            text: "녹음하기";
+            color: Theme.label;
+            font-size: 13px;
+            font-weight: 600;
+            vertical-alignment: center;
+        }
+    }
+
+    t := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+// 받아쓴 내용 위, 아래쪽 가운데에 떠 있는 컨트롤러: 상태 · 진행 시간 · 버튼.
+// 마이크 녹음 중에는 일시 정지/이어서 녹음 버튼이 함께 놓인다.
+component RecorderBar inherits Rectangle {
+    in property <SessionState> state;
+    in property <string> elapsed;
+    in property <bool> is-mic;
+    // 마이크 녹음이 진행 중(일시 정지가 아님)
+    in property <bool> recording;
+    callback toggle();
+    callback stop();
+    property <bool> running: state == SessionState.running;
+    width: bar.preferred-width;
+    height: 52px;
+    border-radius: 26px;
+    background: Theme.float;
+    border-width: 1px;
+    border-color: Theme.float-border;
+    drop-shadow-blur: 24px;
+    drop-shadow-offset-y: 6px;
+    drop-shadow-color: Theme.dark ? #00000080 : #00000026;
+
+    // 컨트롤러 빈 곳을 눌러도 아래 글로 통과하지 않게 한다.
+    TouchArea { }
+
+    bar := HorizontalLayout {
+        padding-left: 20px;
+        padding-right: 8px;
+        spacing: 16px;
+
+        HorizontalLayout {
+            spacing: 7px;
+            if running && is-mic && recording: Dot {
+                color: Theme.rec;
+                size: 9px;
+            }
+            Text {
+                text: running && is-mic ? (recording ? "녹음 중" : "일시 정지됨")
+                    : state == SessionState.running ? "받아쓰는 중"
+                    : state == SessionState.done ? "완료"
+                    : state == SessionState.cancelled ? "중지됨" : "오류";
+                color: state == SessionState.failed || (running && is-mic && recording) ? Theme.rec
+                    : running && !is-mic ? Theme.label : Theme.secondary;
+                font-size: 13px;
+                font-weight: 600;
+                vertical-alignment: center;
+            }
+        }
+
+        Text {
+            text: elapsed;
+            color: Theme.label;
+            font-size: 17px;
+            font-weight: 500;
+            font-family: "Menlo";
+            vertical-alignment: center;
+        }
+
+        HorizontalLayout {
+            spacing: 8px;
+            if running && is-mic: VerticalLayout {
+                alignment: center;
+                RecordButton {
+                    recording: root.recording;
+                    clicked => {
+                        root.toggle();
+                    }
+                }
+            }
+            if running: VerticalLayout {
+                alignment: center;
+                StopButton {
+                    clicked => {
+                        root.stop();
+                    }
+                }
+            }
+        }
+    }
+}
+
+// 시그니처: 화자마다 트랙 하나. 말한 구간이 블록으로 놓이고, 녹음이 진행되면 오른쪽 끝에서 자란다.
+// 이름 열 너비(64px)와 간격(12px)은 SegmentRow 와 같아서 트랙과 본문이 같은 선에서 시작한다.
+component Tracks inherits VerticalLayout {
+    in property <[Track]> tracks;
+    // 이름을 고치는 중인 화자 라벨. 받아쓴 내용에서 "화자 이름 변경"을 골라도 여기가 열린다.
+    in-out property <string> editing-key: "-";
+    callback rename(string, string);
+    callback edit-done();
+    spacing: 4px;
+
+    for t in tracks: HorizontalLayout {
+        height: 18px;
+        spacing: 12px;
+        Rectangle {
+            width: 64px;
+            // 편집 중에는 옆 트랙 위에 그린다.
+            z: editing-key == t.key ? 1 : 0;
+            // 이름은 눌러서 고친다. 마우스를 올리면 옅은 면으로 알려 준다.
+            Rectangle {
+                x: -4px;
+                width: parent.width + 8px;
+                border-radius: 4px;
+                background: name-touch.has-hover && editing-key != t.key ? Theme.control : transparent;
+            }
+
+            if editing-key != t.key: Text {
+                width: 100%;
+                text: t.name;
+                color: Theme.speaker(t.speaker);
+                font-size: 12px;
+                font-weight: t.speaking ? 700 : 500;
+                vertical-alignment: center;
+                overflow: elide;
+            }
+
+            name-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => {
+                    editing-key = t.key;
+                }
+            }
+
+            ContextMenuArea {
+                Menu {
+                    MenuItem {
+                        title: "화자 이름 변경";
+                        activated => {
+                            editing-key = t.key;
+                        }
+                    }
+                }
+            }
+
+            // 입력칸은 이름 열보다 넓게 트랙 위에 겹쳐 띄운다.
+            if editing-key == t.key: InlineEdit {
+                x: -6px;
+                y: (parent.height - self.height) / 2;
+                width: 180px;
+                text: t.name;
+                font-size: 12px;
+                font-weight: 600;
+                text-color: Theme.speaker(t.speaker);
+                commit(text) => {
+                    editing-key = "-";
+                    root.rename(t.key, text);
+                    root.edit-done();
+                }
+                cancel => {
+                    editing-key = "-";
+                    root.edit-done();
+                }
+            }
+        }
+
+        Rectangle {
+            Rectangle {
+                y: (parent.height - self.height) / 2;
+                height: 2px;
+                border-radius: 1px;
+                background: Theme.track;
+            }
+
+            for p in t.parts: Rectangle {
+                x: parent.width * p.start;
+                y: (parent.height - self.height) / 2;
+                width: Math.max(2px, parent.width * p.len - 1px);
+                height: 8px;
+                border-radius: 2px;
+                background: Theme.speaker(t.speaker);
+            }
+        }
+
+        Text {
+            width: 34px;
+            text: t.share;
+            color: Theme.secondary;
+            font-size: 11px;
+            font-family: "Menlo";
+            horizontal-alignment: right;
+            vertical-alignment: center;
+        }
     }
 }
 
 component SegmentRow inherits HorizontalLayout {
     in property <Segment> seg;
-    in property <bool> live;
-    spacing: 14px;
+    callback edit-speaker(string);
+    spacing: 12px;
     padding-top: 10px;
     padding-bottom: 10px;
 
     VerticalLayout {
+        width: 64px;
+        padding-top: 2px;
         alignment: start;
-        Avatar {
-            initial: seg.initial;
-            tint: seg.tint;
-        }
-    }
+        spacing: 3px;
+        Text {
+            text: seg.name;
+            color: Theme.speaker(seg.speaker);
+            font-size: 13px;
+            font-weight: 600;
+            overflow: elide;
 
-    VerticalLayout {
-        spacing: 6px;
-        HorizontalLayout {
-            spacing: 10px;
-            alignment: start;
-            Text {
-                text: seg.speaker;
-                color: seg.tint;
-                font-size: 13px;
-                font-weight: 700;
-            }
-
-            Text {
-                text: seg.time;
-                color: Theme.muted;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-
-            if live: Rectangle {
-                width: live-label.preferred-width + 14px;
-                height: 18px;
-                border-radius: 9px;
-                background: Theme.accent.with-alpha(0.16);
-                live-label := Text {
-                    text: "인식 중";
-                    color: Theme.accent;
-                    font-size: 10px;
-                    font-weight: 700;
+            ContextMenuArea {
+                Menu {
+                    MenuItem {
+                        title: "화자 이름 변경";
+                        activated => {
+                            root.edit-speaker(seg.key);
+                        }
+                    }
                 }
             }
         }
 
         Text {
-            text: seg.text + (live ? "  ▍" : "");
-            color: live ? Theme.muted : Theme.text-body;
-            font-size: 15px;
-            wrap: word-wrap;
-        }
-    }
-}
-
-component MeetingItem inherits Rectangle {
-    in property <Meeting> meeting;
-    in property <bool> selected;
-    callback clicked();
-    height: 58px;
-    border-radius: 10px;
-    background: selected ? Theme.surface-hi : touch.has-hover ? Theme.surface : transparent;
-    animate background { duration: 150ms; }
-
-    if selected: Rectangle {
-        x: 0;
-        width: 3px;
-        height: 24px;
-        border-radius: 2px;
-        background: Theme.accent;
-    }
-
-    VerticalLayout {
-        padding-left: 14px;
-        padding-right: 12px;
-        alignment: center;
-        spacing: 4px;
-        Text {
-            text: meeting.title;
-            color: selected ? Theme.text : Theme.text-body;
-            font-size: 13px;
-            font-weight: selected ? 600 : 500;
-            overflow: elide;
-        }
-
-        Text {
-            text: meeting.meta;
-            color: Theme.muted;
+            text: seg.time;
+            color: Theme.secondary;
             font-size: 11px;
+            font-family: "Menlo";
         }
     }
 
-    touch := TouchArea {
-        clicked => {
-            root.clicked();
-        }
+    Text {
+        text: seg.text;
+        color: Theme.label;
+        font-size: 15px;
+        wrap: word-wrap;
     }
 }
 
-component Waveform inherits HorizontalLayout {
-    in property <bool> active;
-    spacing: 3px;
-    alignment: center;
-    for i in 28: Rectangle {
-        property <float> phase: i * 0.55;
-        property <float> amp: active
-            ? 0.25 + 0.75 * Math.abs(Math.sin((animation-tick() / 1ms) * 0.006 * 1rad + phase * 1rad) * Math.sin((animation-tick() / 1ms) * 0.0023 * 1rad + i * 1.3 * 1rad))
-            : 0.12;
-        y: (parent.height - self.height) / 2;
-        width: 3px;
-        height: 4px + 24px * amp;
-        border-radius: 1.5px;
-        background: active ? @linear-gradient(180deg, Theme.accent 0%, Theme.accent-2 100%) : Theme.border;
-    }
-}
-
-component RecordButton inherits Rectangle {
+// 지금 받아쓰는 문장. 화면의 주인공이라 본문보다 크게, 옅은 면 위에 둔다.
+component LiveRow inherits HorizontalLayout {
+    in property <Segment> seg;
     in property <bool> recording;
-    callback clicked();
-    width: 56px;
-    height: 56px;
-    border-radius: 28px;
-    background: recording ? Theme.rec : Theme.accent;
-    drop-shadow-blur: 18px;
-    drop-shadow-color: (recording ? Theme.rec : Theme.accent).with-alpha(0.45);
-    animate background, drop-shadow-color { duration: 200ms; }
+    spacing: 12px;
+    padding-top: 14px;
+    padding-bottom: 14px;
 
     Rectangle {
-        width: recording ? 18px : 20px;
-        height: recording ? 18px : 20px;
-        border-radius: recording ? 4px : 10px;
-        background: white;
-        animate width, height, border-radius { duration: 200ms; easing: ease-out; }
+        width: 64px;
+        // 면은 본문 열보다 좌우로 12px 넓다. 글자는 위 문장들과 같은 선에 맞춘다.
+        Rectangle {
+            x: -12px;
+            y: -14px;
+            width: root.width + 24px;
+            height: root.height;
+            border-radius: 10px;
+            background: Theme.live;
+        }
+
+        VerticalLayout {
+            padding-top: 3px;
+            alignment: start;
+            spacing: 3px;
+            Text {
+                text: seg.name;
+                color: Theme.speaker(seg.speaker);
+                font-size: 13px;
+                font-weight: 600;
+                overflow: elide;
+            }
+
+            Text {
+                text: recording ? "받아쓰는 중" : "멈춤";
+                color: Theme.secondary;
+                font-size: 11px;
+            }
+        }
     }
 
-    TouchArea {
+    Text {
+        text: seg.text;
+        color: Theme.label;
+        font-size: 17px;
+        font-weight: 500;
+        wrap: word-wrap;
+    }
+}
+
+// 상세 화면 오른쪽 위의 대화 내용 복사 버튼. 아이콘만 두고, 마우스를 올리면 이름을,
+// 복사하면 체크 표시와 "복사됨"을 잠깐 보여 준다 (feedback.md).
+component CopyButton inherits HorizontalLayout {
+    in property <bool> enabled;
+    // 메뉴 막대로 복사해도 같은 표시가 뜨도록 창과 공유한다.
+    in-out property <bool> copied;
+    callback clicked();
+    spacing: 6px;
+    alignment: end;
+
+    Text {
+        text: copied ? "복사됨" : t.has-hover && enabled ? "대화 내용 복사" : "";
+        color: Theme.secondary;
+        font-size: 12px;
+        vertical-alignment: center;
+    }
+
+    Rectangle {
+        width: 28px;
+        height: 28px;
+        border-radius: 6px;
+        background: !enabled ? transparent : t.pressed ? Theme.control-hover : t.has-hover ? Theme.control : transparent;
+        opacity: enabled ? 1 : 0.45;
+        accessible-role: button;
+        accessible-label: copied ? "복사됨" : "대화 내용 복사";
+        accessible-enabled: enabled;
+        accessible-action-default => {
+            if (enabled) {
+                root.clicked();
+            }
+        }
+
+        // 겹친 두 장의 종이
+        if !copied: Path {
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: Theme.label;
+            stroke-width: 1.4px;
+            commands: "M6 6 V3.5 A1.5 1.5 0 0 1 7.5 2 H12.5 A1.5 1.5 0 0 1 14 3.5 V8.5 A1.5 1.5 0 0 1 12.5 10 H10 M3.5 6 H8.5 A1.5 1.5 0 0 1 10 7.5 V12.5 A1.5 1.5 0 0 1 8.5 14 H3.5 A1.5 1.5 0 0 1 2 12.5 V7.5 A1.5 1.5 0 0 1 3.5 6 Z";
+        }
+        if copied: Path {
+            width: 16px;
+            height: 16px;
+            viewbox-width: 16;
+            viewbox-height: 16;
+            stroke: Theme.label;
+            stroke-width: 1.6px;
+            commands: "M3 8.5 L6.5 12 L13 4.5";
+        }
+
+        t := TouchArea {
+            enabled: root.enabled;
+            clicked => {
+                root.clicked();
+            }
+        }
+    }
+
+    Timer {
+        interval: 1.5s;
+        running: root.copied;
+        triggered => {
+            root.copied = false;
+        }
+    }
+}
+
+// 확인 시트의 버튼. Tab 으로 옮겨 가고 Space 로 누른다. 포커스가 있으면 테두리를 그린다.
+component DialogButton inherits Rectangle {
+    in property <string> text;
+    callback clicked();
+    height: 28px;
+    width: Math.max(72px, label.preferred-width + 28px);
+    border-radius: 6px;
+    background: t.pressed ? Theme.control-hover.darker(0.05) : t.has-hover ? Theme.control-hover : Theme.control;
+    border-width: fs.has-focus ? 2px : 0px;
+    border-color: Theme.focus;
+    accessible-role: button;
+    accessible-label: text;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    label := Text {
+        text: root.text;
+        color: Theme.label;
+        font-size: 13px;
+    }
+
+    fs := FocusScope {
+        key-pressed(event) => {
+            if (event.text == " ") {
+                root.clicked();
+                return accept;
+            }
+            reject
+        }
+    }
+
+    t := TouchArea {
         clicked => {
             root.clicked();
+        }
+    }
+}
+
+// 되돌릴 수 없는 삭제를 확인하는 시트. Return 으로 지워지지 않게 기본 버튼을 두지 않는다 (alerts.md).
+// Esc 로 닫는다.
+component ConfirmDelete inherits Rectangle {
+    in property <string> name;
+    callback confirm();
+    callback cancel();
+    background: Theme.dark ? #00000066 : #00000033;
+
+    // 뒤 화면을 누르지 못하게 막는다.
+    TouchArea { }
+
+    Rectangle {
+        y: 60px;
+        width: 380px;
+        height: col.preferred-height;
+        border-radius: 12px;
+        background: Theme.float;
+        border-width: 1px;
+        border-color: Theme.float-border;
+        drop-shadow-blur: 30px;
+        drop-shadow-offset-y: 10px;
+        drop-shadow-color: Theme.dark ? #00000099 : #00000033;
+
+        col := VerticalLayout {
+            padding: 20px;
+            spacing: 8px;
+            Text {
+                text: "‘" + root.name + "’ 기록을 삭제할까요?";
+                color: Theme.label;
+                font-size: 13px;
+                font-weight: 700;
+                wrap: word-wrap;
+            }
+
+            Text {
+                text: "받아쓴 내용과 녹음 파일이 함께 삭제되며, 되돌릴 수 없습니다. 가져온 원본 음성 파일은 지우지 않습니다.";
+                color: Theme.secondary;
+                font-size: 12px;
+                wrap: word-wrap;
+            }
+
+            HorizontalLayout {
+                padding-top: 12px;
+                alignment: end;
+                spacing: 8px;
+                DialogButton {
+                    text: "취소";
+                    clicked => {
+                        root.cancel();
+                    }
+                }
+
+                DialogButton {
+                    text: "삭제";
+                    clicked => {
+                        root.confirm();
+                    }
+                }
+            }
         }
     }
 }
@@ -195,244 +914,347 @@ export component AppWindow inherits Window {
     in property <Segment> partial;
     in property <bool> has-partial;
     in property <bool> recording;
+    in property <SessionState> state;
+    // 선택한 회의가 마이크 녹음인지
+    in property <bool> is-mic;
+    // 받아쓰는 중인 회의가 하나라도 있는지
+    in property <bool> busy;
     in property <string> elapsed: "00:00:00";
     in property <string> meeting-title;
     in property <string> subtitle;
+    in property <string> error-text;
+    in property <[Track]> tracks;
+    callback import-file();
+    callback new-recording();
     callback toggle-recording();
-    callback new-meeting();
+    callback stop();
+    callback rename-session(int, string);
+    // 삭제 확인 시트를 연다.
+    callback delete-session(int);
+    // 삭제를 확인한다 (확인 시트에서 '삭제'를 누름).
+    callback confirm-delete();
+    callback rename-speaker(string, string);
+    // 선택한 회의의 대화 내용을 클립보드에 넣는다. 성공하면 true.
+    callback copy-transcript() -> bool;
+    property <bool> transcript-copied;
+    function copy() {
+        if (segments.length > 0 && root.copy-transcript()) {
+            transcript-copied = true;
+        }
+    }
+    // 삭제 확인 시트. Rust 가 delete-session 을 받고 연다.
+    in-out property <bool> confirming-delete;
+    in property <string> delete-name;
+    // 이름을 고치는 중인 사이드바 행 (-1: 없음)
+    property <int> editing-meeting: -1;
+    property <bool> has-selection: selected-meeting >= 0 && selected-meeting < meetings.length;
+    property <bool> editing-any: editing-meeting >= 0 || tracks-view.editing-key != "-";
+    forward-focus: scope;
 
     title: "recosori";
+
+    // 모든 명령을 메뉴 막대에도 둔다 (the-menu-bar.md). 단축키는 여기서만 정한다.
+    // Slint 는 macOS 의 ⌘ 를 Control 로 다룬다.
+    MenuBar {
+        Menu {
+            title: "파일";
+            MenuItem {
+                title: "녹음하기";
+                shortcut: @keys(Control + N);
+                enabled: !busy && !confirming-delete;
+                activated => {
+                    root.new-recording();
+                }
+            }
+            MenuItem {
+                title: "녹음 파일 가져오기…";
+                shortcut: @keys(Control + O);
+                enabled: !busy && !confirming-delete;
+                activated => {
+                    root.import-file();
+                }
+            }
+            MenuSeparator { }
+            MenuItem {
+                title: "이름 변경";
+                enabled: has-selection && !editing-any && !confirming-delete && root.width >= 860px;
+                activated => {
+                    root.editing-meeting = root.selected-meeting;
+                }
+            }
+            MenuItem {
+                title: "삭제";
+                shortcut: @keys(Control + Backspace);
+                // 이름을 고치는 중이면 ⌘⌫ 는 입력칸의 글자 지우기여야 한다.
+                enabled: has-selection && !meetings[selected-meeting].running && !editing-any && !confirming-delete;
+                activated => {
+                    root.delete-session(root.selected-meeting);
+                }
+            }
+        }
+        Menu {
+            title: "편집";
+            MenuItem {
+                title: "대화 내용 복사";
+                // ⌘C 는 선택한 글자 복사로 남겨 둔다.
+                shortcut: @keys(Control + Shift + C);
+                enabled: segments.length > 0 && !editing-any && !confirming-delete;
+                activated => {
+                    root.copy();
+                }
+            }
+        }
+        Menu {
+            title: "녹음";
+            MenuItem {
+                title: recording ? "일시 정지" : "이어서 녹음";
+                shortcut: @keys(Control + R);
+                enabled: state == SessionState.running && is-mic;
+                activated => {
+                    root.toggle-recording();
+                }
+            }
+            MenuItem {
+                title: "끝내기";
+                shortcut: @keys(Control + ".");
+                enabled: state == SessionState.running;
+                activated => {
+                    root.stop();
+                }
+            }
+        }
+    }
     preferred-width: 1180px;
     preferred-height: 760px;
-    min-width: 860px;
-    min-height: 560px;
+    min-width: 560px;
+    min-height: 480px;
     background: Theme.bg;
 
-    HorizontalLayout {
-        // ── Sidebar ──────────────────────────────
-        Rectangle {
-            width: 268px;
-            background: Theme.sidebar;
-            Rectangle {
-                x: parent.width - 1px;
+    // 목록 키보드 조작: ↑/↓ 선택, Return 이름 변경. 명령 단축키는 메뉴 막대에 있다.
+    scope := FocusScope {
+        key-pressed(event) => {
+            // 시트가 떠 있으면 Esc(닫기)와 Tab(버튼 사이 이동)만 받는다.
+            if (confirming-delete) {
+                if (event.text == Key.Tab || event.text == Key.Backtab) {
+                    return reject;
+                }
+                if (event.text == Key.Escape) {
+                    confirming-delete = false;
+                    scope.focus();
+                }
+                return accept;
+            }
+            if (event.modifiers.control || event.modifiers.alt || event.modifiers.meta) {
+                return reject;
+            }
+            if (event.text == Key.UpArrow && selected-meeting > 0) {
+                selected-meeting -= 1;
+                return accept;
+            }
+            if (event.text == Key.DownArrow && selected-meeting < meetings.length - 1) {
+                selected-meeting += 1;
+                return accept;
+            }
+            if (event.text == Key.Return && has-selection && root.width >= 860px) {
+                editing-meeting = selected-meeting;
+                return accept;
+            }
+            reject
+        }
+
+        HorizontalLayout {
+            // 창 너비로 사이드바 표시를 정하므로, 창 크기를 이 레이아웃에서 역으로 계산하지 않게 고정한다.
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            // 창이 좁으면 사이드바를 접는다 (sidebars.md › Desktop)
+            if root.width >= 860px: Sidebar {
+                width: 240px;
+                meetings: root.meetings;
+                recording: root.recording;
+                busy: root.busy;
+                selected <=> root.selected-meeting;
+                editing <=> root.editing-meeting;
+                rename(i, text) => {
+                    root.rename-session(i, text);
+                }
+                edit-done => {
+                    scope.focus();
+                }
+                delete(i) => {
+                    root.delete-session(i);
+                }
+                new-recording => {
+                    root.new-recording();
+                }
+                import-file => {
+                    root.import-file();
+                }
+            }
+            if root.width >= 860px: Rectangle {
                 width: 1px;
-                background: Theme.border;
+                background: Theme.separator;
             }
 
             VerticalLayout {
-                padding: 18px;
-                padding-top: 40px;
-                spacing: 18px;
-                alignment: start;
+                // 헤더: 제목, 그 아래 화자 트랙
+                VerticalLayout {
+                    vertical-stretch: 0;
+                    padding-left: 28px;
+                    padding-right: 28px;
+                    padding-top: 20px;
+                    padding-bottom: 16px;
+                    spacing: 18px;
 
-                HorizontalLayout {
-                    spacing: 10px;
-                    alignment: start;
-                    Rectangle {
-                        width: 28px;
-                        height: 28px;
-                        border-radius: 8px;
-                        background: @linear-gradient(135deg, Theme.accent 0%, Theme.accent-2 100%);
-                        Text {
-                            text: "R";
-                            color: white;
-                            font-size: 14px;
-                            font-weight: 800;
+                    HorizontalLayout {
+                        spacing: 12px;
+                        VerticalLayout {
+                            spacing: 3px;
+                            Text {
+                                text: meeting-title;
+                                color: Theme.label;
+                                font-size: 20px;
+                                font-weight: 700;
+                                overflow: elide;
+                            }
+
+                            Text {
+                                text: subtitle;
+                                color: Theme.secondary;
+                                font-size: 12px;
+                                overflow: elide;
+                            }
+
+                            if error-text != "": Text {
+                                text: error-text;
+                                color: Theme.rec;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+                        }
+
+                        VerticalLayout {
+                            alignment: start;
+                            horizontal-stretch: 0;
+                            CopyButton {
+                                enabled: segments.length > 0;
+                                copied <=> root.transcript-copied;
+                                clicked => {
+                                    root.copy();
+                                }
+                            }
                         }
                     }
 
-                    Text {
-                        text: "recosori";
-                        color: Theme.text;
-                        font-size: 17px;
-                        font-weight: 700;
-                        vertical-alignment: center;
+                    tracks-view := Tracks {
+                        tracks: root.tracks;
+                        rename(key, name) => {
+                            root.rename-speaker(key, name);
+                        }
+                        edit-done => {
+                            scope.focus();
+                        }
                     }
                 }
 
                 Rectangle {
-                    height: 40px;
-                    border-radius: 10px;
-                    background: new-touch.has-hover ? Theme.surface-hi : Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    animate background { duration: 120ms; }
-                    Text {
-                        text: "＋  새 회의";
-                        color: Theme.text;
-                        font-size: 13px;
-                        font-weight: 600;
-                    }
+                    height: 1px;
+                    background: Theme.separator;
+                }
 
-                    new-touch := TouchArea {
-                        clicked => {
-                            root.new-meeting();
+                Rectangle {
+                    vertical-stretch: 1;
+
+                    transcript := ScrollView {
+                        changed content-height => {
+                            self.content-y = Math.min(0px, self.visible-height - self.content-height);
+                        }
+
+                        VerticalLayout {
+                            // 왼쪽 선은 헤더와 맞추고, 줄이 너무 길어지지 않게 폭을 약 760px 로 묶는다.
+                            padding-left: 28px;
+                            padding-right: Math.max(28px, transcript.visible-width - 28px - 760px);
+                            padding-top: 8px;
+                            // 마지막 줄이 떠 있는 컨트롤러에 가리지 않게 그만큼 비워 둔다.
+                            padding-bottom: 104px;
+                            alignment: start;
+
+                            for s in segments: SegmentRow {
+                                seg: s;
+                                edit-speaker(key) => {
+                                    tracks-view.editing-key = key;
+                                }
+                            }
+
+                            if has-partial: VerticalLayout {
+                                padding-top: 6px;
+                                LiveRow {
+                                    seg: partial;
+                                    recording: root.state == SessionState.running && (!root.is-mic || root.recording);
+                                }
+                            }
                         }
                     }
-                }
 
-                Text {
-                    text: "최근 회의";
-                    color: Theme.muted;
-                    font-size: 11px;
-                    font-weight: 600;
-                    letter-spacing: 0.5px;
-                }
+                    if state == SessionState.empty: VerticalLayout {
+                        alignment: center;
+                        spacing: 6px;
+                        Text {
+                            text: "새 녹음을 시작하거나 음성 파일을 가져오세요";
+                            color: Theme.label;
+                            font-size: 15px;
+                            font-weight: 600;
+                            horizontal-alignment: center;
+                        }
 
-                VerticalLayout {
-                    spacing: 2px;
-                    alignment: start;
-                    for m[i] in meetings: MeetingItem {
-                        meeting: m;
-                        selected: i == selected-meeting;
+                        Text {
+                            text: "녹음하기 ⌘N · 녹음 파일 가져오기 ⌘O (m4a, mp3, wav, flac)";
+                            color: Theme.secondary;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                        }
+                    }
+
+                    if state != SessionState.empty: RecorderBar {
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - self.height - 24px;
+                        state: root.state;
+                        elapsed: root.elapsed;
+                        is-mic: root.is-mic;
+                        recording: root.recording;
+                        toggle => {
+                            root.toggle-recording();
+                        }
+                        stop => {
+                            root.stop();
+                        }
+                    }
+
+                    if !busy: RecordStartButton {
+                        x: parent.width - self.width - 24px;
+                        y: parent.height - self.height - 24px;
                         clicked => {
-                            selected-meeting = i;
+                            root.new-recording();
                         }
                     }
                 }
             }
         }
 
-        // ── Main ─────────────────────────────────
-        VerticalLayout {
-            // Header
-            HorizontalLayout {
-                padding-left: 36px;
-                padding-right: 36px;
-                padding-top: 36px;
-                padding-bottom: 20px;
-                spacing: 16px;
-
-                VerticalLayout {
-                    spacing: 6px;
-                    Text {
-                        text: meeting-title;
-                        color: Theme.text;
-                        font-size: 24px;
-                        font-weight: 700;
-                    }
-
-                    Text {
-                        text: subtitle;
-                        color: Theme.muted;
-                        font-size: 13px;
-                    }
-                }
-
-                VerticalLayout {
-                    alignment: center;
-                    Rectangle {
-                        width: pill.preferred-width + 28px;
-                        height: 34px;
-                        border-radius: 17px;
-                        background: recording ? Theme.rec.with-alpha(0.12) : Theme.surface;
-                        border-width: 1px;
-                        border-color: recording ? Theme.rec.with-alpha(0.35) : Theme.border;
-                        animate background, border-color { duration: 200ms; }
-
-                        pill := HorizontalLayout {
-                            spacing: 8px;
-                            alignment: center;
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 8px;
-                                    height: 8px;
-                                    border-radius: 4px;
-                                    background: recording ? Theme.rec : Theme.muted;
-                                    opacity: recording ? 0.55 + 0.45 * Math.sin((animation-tick() / 1ms) * 0.006 * 1rad) : 1;
-                                }
-                            }
-
-                            Text {
-                                text: recording ? "녹음 중" : "대기";
-                                color: recording ? Theme.rec : Theme.muted;
-                                font-size: 12px;
-                                font-weight: 700;
-                                vertical-alignment: center;
-                            }
-
-                            Text {
-                                text: elapsed;
-                                color: Theme.text;
-                                font-size: 12px;
-                                font-family: "Menlo";
-                                vertical-alignment: center;
-                            }
-                        }
-                    }
-                }
+        if confirming-delete: ConfirmDelete {
+            x: 0;
+            y: 0;
+            width: root.width;
+            height: root.height;
+            name: root.delete-name;
+            confirm => {
+                root.confirm-delete();
+                scope.focus();
             }
-
-            Rectangle {
-                height: 1px;
-                background: Theme.border;
-            }
-
-            // Transcript
-            transcript := ScrollView {
-                vertical-stretch: 1;
-                changed content-height => {
-                    self.content-y = Math.min(0px, self.visible-height - self.content-height);
-                }
-
-                VerticalLayout {
-                    padding-left: 36px;
-                    padding-right: 44px;
-                    padding-top: 16px;
-                    padding-bottom: 24px;
-                    alignment: start;
-
-                    for s in segments: SegmentRow {
-                        seg: s;
-                        live: false;
-                    }
-
-                    if has-partial: SegmentRow {
-                        seg: partial;
-                        live: true;
-                    }
-                }
-            }
-
-            // Control dock
-            HorizontalLayout {
-                alignment: center;
-                padding-bottom: 24px;
-                padding-top: 8px;
-
-                Rectangle {
-                    width: 440px;
-                    height: 76px;
-                    border-radius: 38px;
-                    background: Theme.surface;
-                    border-width: 1px;
-                    border-color: Theme.border;
-                    drop-shadow-blur: 30px;
-                    drop-shadow-offset-y: 8px;
-                    drop-shadow-color: #00000080;
-
-                    HorizontalLayout {
-                        padding-left: 20px;
-                        padding-right: 10px;
-                        spacing: 16px;
-                        alignment: space-between;
-
-                        Waveform {
-                            active: recording;
-                        }
-
-                        VerticalLayout {
-                            alignment: center;
-                            RecordButton {
-                                recording: recording;
-                                clicked => {
-                                    root.toggle-recording();
-                                }
-                            }
-                        }
-                    }
-                }
+            cancel => {
+                root.confirming-delete = false;
+                scope.focus();
             }
         }
     }

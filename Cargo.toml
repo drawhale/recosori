@@ -2,9 +2,26 @@
 name = "recosori"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.95"
 
 [dependencies]
+arboard = { version = "3.7.0", default-features = false }
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
+cpal = "0.18.2"
+dotenvy = "0.15.7"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
+hound = "3.5.1"
+rfd = "0.18.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 slint = "1.19"
+symphonia = { version = "0.6.1", features = ["aac", "isomp4", "mp3", "alac", "pcm", "wav", "flac"] }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-tungstenite = { version = "0.30.0", features = ["native-tls"] }
 
 [build-dependencies]
 slint-build = "1.19"
+
+# 시스템 설정의 '대비 증가'를 읽는다.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSWorkspace"] }
