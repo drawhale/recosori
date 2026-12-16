@@ -1,6 +1,6 @@
 //! 개발용 가짜 Soniox 서버. 실제 말소리 없이 긴 녹음을 빠르게 흉내 낸다.
 //!
-//!   cargo run --example mock_soniox -- <문단 수> <초당 문단 수> [첫 연결을 끊을 문단 번호]
+//!   cargo run --example mock_soniox -- <문단 수> <초당 문단 수> [첫 연결을 끊을 문단 번호] [402 오류를 낼 문단 번호]
 //!   RECOSORI_STT_URL=ws://127.0.0.1:9123 RECOSORI_FAKE_MIC=1 SONIOX_API_KEY=x cargo run --release
 //!
 //! 문단을 다 보낸 뒤에는 조용히 기다리다가, 앱이 스트림 끝(빈 텍스트 프레임)을 보내면 finished 로 답한다.
@@ -27,6 +27,7 @@ async fn main() {
     let total = args.next().unwrap_or(2000);
     let per_sec = args.next().unwrap_or(50);
     let drop_at = args.next();
+    let fail_at = args.next();
 
     let listener = TcpListener::bind("127.0.0.1:9123").await.expect("bind 127.0.0.1:9123");
     let sent = Arc::new(AtomicUsize::new(0));
@@ -56,6 +57,13 @@ async fn main() {
                     },
                     _ = pace.tick(), if sent.load(Ordering::Relaxed) < total => {
                         let n = sent.fetch_add(1, Ordering::Relaxed);
+                        if Some(n) == fail_at {
+                            eprintln!("연결 {connection}: 문단 {n} 에서 402 오류");
+                            let error = json!({"tokens": [], "error_code": 402, "error_type": "organization_balance_exhausted",
+                                "error_message": "Balance exhausted.", "request_id": "mock-request"});
+                            let _ = ws.send(Message::text(error.to_string())).await;
+                            return;
+                        }
                         if Some(n) == drop_at {
                             eprintln!("연결 {connection}: 문단 {n} 에서 일부러 끊음");
                             return;

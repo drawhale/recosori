@@ -1,6 +1,7 @@
 mod audio;
 mod doc;
 mod import;
+mod log;
 mod store;
 mod stt;
 mod summary;
@@ -15,10 +16,14 @@ use std::time::{Duration, Instant};
 
 use chrono::{Local, TimeZone};
 use doc::Doc;
+use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel};
 use store::Meta;
 
 slint::include_modules!();
+
+/// 녹음 컨트롤러의 파형 막대 수.
+const LEVEL_BARS: usize = 34;
 
 /// 한 문단이 이보다 길어지면 문장이 끝나는 곳에서 끊는다 (바이트).
 const LONG_PARAGRAPH: usize = 1200;
@@ -26,7 +31,10 @@ const LONG_PARAGRAPH: usize = 1200;
 /// 진행 중인 녹음.
 struct Live {
     id: String,
-    started: Instant,
+    /// 지금까지 녹음한 길이(ms). 일시정지한 동안은 세지 않는다.
+    active_ms: u64,
+    /// 녹음을 시작하거나 재개한 시각. 일시정지 중이면 None.
+    resumed: Option<Instant>,
     mic: audio::Mic,
     model: Rc<VecModel<Line>>,
     /// 확정된 문단을 이어 쓴다. 앱이 죽어도 여기까지는 남는다.
@@ -40,6 +48,8 @@ struct Live {
     open_ms: u64,
     /// 화자나 확정 문단이 바뀌어 화자 패널을 다시 그려야 한다.
     dirty: bool,
+    /// 받아쓴 글을 파일에 쓰지 못했다. 같은 오류를 문단마다 로그에 남기지 않으려고 기억한다.
+    write_failed: bool,
     /// 녹음 완료를 누른 시점의 길이(초).
     duration: Option<u64>,
     heard: bool,
@@ -47,12 +57,16 @@ struct Live {
 }
 
 impl Live {
+    fn elapsed_ms(&self) -> u64 {
+        self.active_ms + self.resumed.map_or(0, |since| since.elapsed().as_millis() as u64)
+    }
+
     fn on_tokens(&mut self, finals: Vec<stt::Final>, pending: &str, pending_speaker: Option<String>) {
-        let now = self.started.elapsed().as_millis() as u64;
+        let now = self.elapsed_ms();
         for token in finals {
             match token.text.as_str() {
-                "<end>" => self.end_paragraph(),
-                "<fin>" => {}
+                // <end> 는 발화 끝, <fin> 은 일시정지하며 요청한 확정이 끝났다는 표시.
+                "<end>" | "<fin>" => self.end_paragraph(),
                 text => {
                     if !self.cur.text.is_empty() && token.speaker.is_some() && token.speaker != self.cur.speaker {
                         self.end_paragraph();
@@ -110,7 +124,11 @@ impl Live {
             return;
         }
         let line = std::mem::take(&mut self.cur);
-        let _ = self.file.write_all(line.encode().as_bytes());
+        if let Err(e) = self.file.write_all(line.encode().as_bytes()) {
+            if !std::mem::replace(&mut self.write_failed, true) {
+                log::error("transcript_write_failed", json!({ "record": self.id, "error": e.to_string() }));
+            }
+        }
         self.set_last_row(line.start_ms, line.speaker.as_deref(), line.text.clone());
         self.doc.lines.push(line);
         self.open = false;
@@ -130,6 +148,8 @@ struct App {
     /// 고른 기록의 문단·화자. 녹음 중인 기록을 고른 동안은 `live.doc` 을 쓴다.
     view: Doc,
     speakers_model: Rc<VecModel<Speaker>>,
+    /// 최근 마이크 입력 크기. 녹음 컨트롤러의 파형.
+    levels: Rc<VecModel<f32>>,
     /// 녹음 중 화자 패널을 1초마다 다시 그리려고 세는 타이머 횟수.
     ticks: u32,
     live: Option<Live>,
@@ -152,6 +172,12 @@ fn app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 /// 백그라운드 작업의 결과를 UI 스레드로 넘긴다.
 fn on_ui(f: impl FnOnce(&mut App) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || app(f));
+}
+
+/// 로그 항목에 값 하나를 더한다.
+fn log_with(mut fields: serde_json::Value, key: &str, value: &str) -> serde_json::Value {
+    fields[key] = json!(value);
+    fields
 }
 
 fn clock(secs: u64) -> String {
@@ -233,7 +259,7 @@ impl App {
         let Some((_, meta)) = self.records.iter().find(|(id, _)| *id == self.selected) else { return };
         let (doc, open, total_ms) = match &self.live {
             Some(live) if live.id == self.selected => {
-                let total = live.duration.map_or_else(|| live.started.elapsed().as_millis() as u64, |secs| secs * 1000);
+                let total = live.duration.map_or_else(|| live.elapsed_ms(), |secs| secs * 1000);
                 (&live.doc, Some(&live.cur).filter(|cur| !cur.text.is_empty()), total)
             }
             _ => (&self.view, None, meta.duration_secs * 1000),
@@ -311,7 +337,12 @@ impl App {
     }
 
     fn toggle_record(&mut self) {
-        if self.live.is_some() { self.stop_recording() } else { self.start_recording() }
+        if let Some(live) = &self.live {
+            log::trail("stop_pressed", json!({ "record": live.id, "elapsed_ms": live.elapsed_ms() }));
+            self.stop_recording();
+        } else {
+            self.start_recording();
+        }
     }
 
     fn start_recording(&mut self) {
@@ -319,7 +350,10 @@ impl App {
         let (tx, rx) = tokio::sync::mpsc::channel(audio::BUFFER_CHUNKS);
         let mic = match audio::Mic::start(tx) {
             Ok(mic) => mic,
-            Err(e) => return self.ui.set_status(e.into()),
+            Err(e) => {
+                log::error("mic_open_failed", json!({ "error": e }));
+                return self.ui.set_status(e.into());
+            }
         };
         let now = Local::now();
         let id = now.format("%Y%m%d-%H%M%S").to_string();
@@ -328,10 +362,12 @@ impl App {
             Ok(file) => file,
             Err(e) => {
                 mic.stop();
+                log::error("record_create_failed", json!({ "record": id, "error": e.to_string() }));
                 return self.ui.set_status(format!("기록을 저장할 수 없습니다: {e}").into());
             }
         };
 
+        log::trail("record_start", json!({ "record": id, "sample_rate": mic.sample_rate }));
         let stt_id = id.clone();
         self.rt.spawn(stt::run(key, mic.sample_rate, rx, move |event| {
             let id = stt_id.clone();
@@ -341,7 +377,8 @@ impl App {
         self.records.insert(0, (id.clone(), meta));
         self.live = Some(Live {
             id: id.clone(),
-            started: Instant::now(),
+            active_ms: 0,
+            resumed: Some(Instant::now()),
             mic,
             model: Rc::new(VecModel::default()),
             file,
@@ -350,6 +387,7 @@ impl App {
             open: false,
             open_ms: 0,
             dirty: false,
+            write_failed: false,
             duration: None,
             heard: false,
             warned: false,
@@ -358,32 +396,50 @@ impl App {
         self.select(&id);
         self.ui.set_elapsed("00:00".into());
         self.ui.set_recording(true);
-        self.timer.start(TimerMode::Repeated, Duration::from_millis(200), || app(|a| a.tick()));
+        self.ui.set_paused(false);
+        self.levels.set_vec(vec![0.0; LEVEL_BARS]);
+        self.timer.start(TimerMode::Repeated, Duration::from_millis(100), || app(|a| a.tick()));
     }
 
     /// 마이크를 끈다. 남은 소리의 받아쓰기가 끝나면 `finish` 가 불린다.
     fn stop_recording(&mut self) {
         if let Some(live) = &mut self.live {
             live.mic.stop();
-            live.duration = Some(live.started.elapsed().as_secs());
+            live.duration = Some(live.elapsed_ms() / 1000);
             self.ui.set_finishing(true);
-            self.ui.set_level(0.0);
         }
+    }
+
+    /// 일시정지하거나 재개한다. 일시정지 중의 소리는 녹음하지 않는다.
+    fn toggle_pause(&mut self) {
+        let Some(live) = self.live.as_mut().filter(|l| l.duration.is_none()) else { return };
+        match live.resumed.take() {
+            Some(since) => live.active_ms += since.elapsed().as_millis() as u64,
+            None => live.resumed = Some(Instant::now()),
+        }
+        let paused = live.resumed.is_none();
+        log::trail(if paused { "pause" } else { "resume" }, json!({ "record": live.id, "elapsed_ms": live.elapsed_ms() }));
+        live.mic.set_paused(paused);
+        self.ui.set_paused(paused);
     }
 
     fn tick(&mut self) {
         let Some(live) = self.live.as_mut().filter(|l| l.duration.is_none()) else { return };
-        let secs = live.started.elapsed().as_secs();
-        let level = live.mic.take_level();
+        let secs = live.elapsed_ms() / 1000;
+        let level = if live.resumed.is_some() { live.mic.take_level() } else { 0.0 };
         live.heard |= level > 0.0;
         self.ui.set_elapsed(clock(secs).into());
-        self.ui.set_level(level.sqrt());
+        // 파형은 왼쪽으로 흐른다. 말소리 크기가 잘 보이게 키워서 그린다.
+        self.levels.remove(0);
+        self.levels.push((level.sqrt() * 1.6).min(1.0));
         if live.mic.failed() {
+            log::error("recording_auto_stopped", json!({ "record": live.id, "reason": "mic_failed", "elapsed_ms": live.elapsed_ms() }));
             self.ui.set_status("마이크 연결이 끊겨 녹음을 마칩니다.".into());
             self.stop_recording();
         } else if !live.heard && !live.warned && secs >= 5 {
             // macOS 는 마이크 권한이 없으면 오류 없이 무음만 넘긴다.
             live.warned = true;
+            log::warn("mic_no_input", json!({ "record": live.id, "elapsed_ms": live.elapsed_ms() }));
             self.ui.set_status("마이크 소리가 들어오지 않습니다. 시스템 설정 › 개인정보 보호 및 보안 › 마이크에서 이 앱을 허용했는지 확인해 주세요.".into());
         } else if live.heard && live.warned {
             live.warned = false;
@@ -391,7 +447,7 @@ impl App {
         }
         // 녹음이 길어지는 만큼 타임라인의 눈금도 움직인다.
         self.ticks += 1;
-        if self.ticks % 5 == 0 && self.is_live(&self.selected) {
+        if self.ticks % 10 == 0 && self.is_live(&self.selected) {
             self.show_speakers();
         }
     }
@@ -416,10 +472,23 @@ impl App {
         live.mic.stop();
         live.end_paragraph();
         self.timer.stop();
-        let duration = live.duration.unwrap_or_else(|| live.started.elapsed().as_secs());
+        let duration = live.duration.unwrap_or_else(|| live.elapsed_ms() / 1000);
+        let context = json!({
+            "record": live.id,
+            "duration_s": duration,
+            "paragraphs": live.doc.lines.len(),
+            // 사용자가 완료를 누르지 않았는데 끝났다면 false 다.
+            "stop_requested": live.duration.is_some(),
+        });
+        match &error {
+            Some(reason) => log::error("recording_ended_with_error", log_with(context, "reason", reason)),
+            None => log::trail("record_finished", context),
+        }
         if let Some((_, meta)) = self.records.iter_mut().find(|(id, _)| *id == live.id) {
             meta.duration_secs = duration;
-            let _ = store::save_meta(&live.id, meta);
+            if let Err(e) = store::save_meta(&live.id, meta) {
+                log::error("meta_save_failed", json!({ "record": live.id, "error": e.to_string() }));
+            }
             if self.selected == live.id {
                 let meta = meta.clone();
                 self.show_meta(&meta);
@@ -430,7 +499,7 @@ impl App {
         }
         self.ui.set_recording(false);
         self.ui.set_finishing(false);
-        self.ui.set_level(0.0);
+        self.ui.set_paused(false);
         self.ui.set_status(error.unwrap_or_default().into());
         self.show_records();
     }
@@ -442,6 +511,9 @@ impl App {
         let id = now.format("%Y%m%d-%H%M%S").to_string();
         let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         self.records.insert(0, (id.clone(), Meta { title, created: now.timestamp(), ..Meta::default() }));
+        let ext = path.extension().map(|e| e.to_string_lossy().into_owned());
+        let size = std::fs::metadata(&path).map(|m| m.len()).ok();
+        log::trail("import_start", json!({ "record": id, "ext": ext, "size_bytes": size }));
         self.importing.insert(id.clone());
         self.show_records();
         self.select(&id);
@@ -460,7 +532,8 @@ impl App {
             let text: String = transcript.lines.iter().map(store::Line::encode).collect();
             store::create(id, meta).and_then(|mut file| file.write_all(text.as_bytes())).map_err(|e| format!("기록을 저장할 수 없습니다: {e}"))
         });
-        if saved.is_err() {
+        if let Err(e) = &saved {
+            log::error("import_failed", json!({ "record": id, "error": e }));
             self.records.remove(row);
         }
         self.show_records();
@@ -473,11 +546,23 @@ impl App {
     }
 
     fn rename(&mut self, title: &str) {
-        let Some(row) = self.records.iter().position(|(id, _)| *id == self.selected) else { return };
+        let id = self.selected.clone();
+        self.rename_record(&id, title);
+    }
+
+    /// 사이드바에서 고친 이름. 빈 이름은 받지 않는다.
+    fn rename_record(&mut self, id: &str, title: &str) {
+        let Some(row) = self.records.iter().position(|(i, _)| i == id) else { return };
+        if title.trim().is_empty() {
+            return;
+        }
         self.records[row].1.title = title.to_string();
         let (id, meta) = &self.records[row];
         let _ = store::save_meta(id, meta);
         self.records_model.set_row_data(row, self.record_item(id, meta));
+        if *id == self.selected && self.ui.get_record_title() != title {
+            self.ui.set_record_title(title.into());
+        }
     }
 
     fn delete_selected(&mut self) {
@@ -519,12 +604,17 @@ impl App {
         }
         match result {
             Ok(summary) => {
-                let _ = store::save_summary(id, &summary);
+                if let Err(e) = store::save_summary(id, &summary) {
+                    log::error("summary_save_failed", json!({ "record": id, "error": e.to_string() }));
+                }
                 if selected {
                     self.ui.set_summary(summary.into());
                 }
             }
-            Err(e) => self.ui.set_status(e.into()),
+            Err(e) => {
+                log::error("summary_failed", json!({ "record": id, "error": e }));
+                self.ui.set_status(e.into());
+            }
         }
     }
 
@@ -562,13 +652,17 @@ impl App {
                 self.ui.set_settings_open(false);
                 self.ui.set_status(SharedString::new());
             }
-            Err(e) => self.ui.set_status(format!("설정을 저장하지 못했습니다: {e}").into()),
+            Err(e) => {
+                log::error("config_save_failed", json!({ "error": e.to_string() }));
+                self.ui.set_status(format!("설정을 저장하지 못했습니다: {e}").into());
+            }
         }
     }
 }
 
 fn main() -> Result<(), slint::PlatformError> {
     let launched = Instant::now();
+    log::init();
     let ui = AppWindow::new()?;
 
     // 개발용: 첫 화면이 그려질 때까지 걸린 시간을 잰다.
@@ -582,6 +676,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     ui.on_toggle_record(|| app(|a| a.toggle_record()));
+    ui.on_toggle_pause(|| app(|a| a.toggle_pause()));
     // 파일 선택 창이 떠 있는 동안에도 타이머·STT 이벤트가 앱 상태를 쓰므로, 창은 app() 밖에서 연다.
     ui.on_import_file(|| {
         let picked = rfd::FileDialog::new()
@@ -594,6 +689,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     ui.on_select(|id| app(|a| a.select(&id)));
     ui.on_rename(|title| app(|a| a.rename(&title)));
+    ui.on_rename_record(|id, title| app(|a| a.rename_record(&id, &title)));
     ui.on_rename_speaker(|key, name| app(|a| a.rename_speaker(&key, &name)));
     ui.on_delete_record(|| app(|a| a.delete_selected()));
     ui.on_summarize(|| app(|a| a.summarize()));
@@ -613,6 +709,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     let records_model = Rc::new(VecModel::default());
     ui.set_records(ModelRc::from(records_model.clone()));
+    let levels = Rc::new(VecModel::from(vec![0.0; LEVEL_BARS]));
+    ui.set_levels(ModelRc::from(levels.clone()));
     let speakers_model = Rc::new(VecModel::default());
     ui.set_speakers(ModelRc::from(speakers_model.clone()));
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime");
@@ -626,6 +724,7 @@ fn main() -> Result<(), slint::PlatformError> {
         lines: Rc::new(VecModel::default()),
         view: Doc::default(),
         speakers_model,
+        levels,
         ticks: 0,
         live: None,
         importing: HashSet::new(),
@@ -639,6 +738,12 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(secs) = std::env::var("RECOSORI_SELFTEST").ok().and_then(|s| s.parse().ok()) {
         Timer::single_shot(Duration::from_millis(300), || app(|a| a.toggle_record()));
         Timer::single_shot(Duration::from_secs(secs), || app(|a| a.toggle_record()));
+        // RECOSORI_SELFTEST_PAUSE="12,20" 이면 12초에 일시정지하고 20초에 재개한다.
+        if let Ok(pause) = std::env::var("RECOSORI_SELFTEST_PAUSE") {
+            for at in pause.split(',').filter_map(|s| s.parse().ok()) {
+                Timer::single_shot(Duration::from_secs(at), || app(|a| a.toggle_pause()));
+            }
+        }
         // RECOSORI_SELFTEST_SPEAKER 가 있으면 녹음을 마친 뒤 화자 1 의 이름을 그 값으로 바꾼다.
         if let Ok(name) = std::env::var("RECOSORI_SELFTEST_SPEAKER") {
             Timer::single_shot(Duration::from_secs(secs + 4), move || app(|a| a.rename_speaker("1", &name)));
@@ -713,7 +818,20 @@ mod ui_tests {
         });
         let name_y = name_y.expect("화자 이름 칸을 눌러 포커스를 줄 수 있어야 한다");
 
-        for (what, x, y) in [("받아쓴 글 영역", 700.0, 500.0), ("사이드바 버튼", 130.0, 95.0), ("기록 목록의 행", 130.0, 150.0)] {
+        let center = |label: &str| {
+            let e = i_slint_backend_testing::ElementHandle::find_by_accessible_label(&ui, label)
+                .find(|e| e.absolute_position().x < 264.0)
+                .unwrap_or_else(|| panic!("사이드바에 {label} 이 있어야 한다"));
+            (e.absolute_position().x + e.size().width / 2.0, e.absolute_position().y + e.size().height / 2.0)
+        };
+        let (button, row, recorder) = (center("녹음 파일 가져오기…"), center("기록"), center("녹음 시작"));
+        let places = [
+            ("받아쓴 글 영역", 700.0, 500.0),
+            ("사이드바 버튼", button.0, button.1),
+            ("기록 목록의 행", row.0, row.1),
+            ("녹음 컨트롤러", recorder.0, recorder.1 + 50.0),
+        ];
+        for (what, x, y) in places {
             send_mouse_click(&ui, 360.0, name_y);
             assert!(typed(&ui), "이름 칸을 다시 누르면 포커스가 들어와야 한다");
             send_mouse_click(&ui, x, y);
@@ -723,5 +841,269 @@ mod ui_tests {
         send_mouse_click(&ui, 360.0, name_y);
         send_key(&ui, Key::Return);
         assert!(!typed(&ui), "Enter 를 누르면 포커스가 풀려야 한다");
+    }
+
+    /// 삭제 아이콘은 확인 창을 띄우고, 창에서 삭제를 골라야만 지운다.
+    #[test]
+    fn delete_asks_for_confirmation() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        ui.set_selected_id("a".into());
+        ui.set_record_title("기록".into());
+        ui.show().unwrap();
+        let deleted = Rc::new(Cell::new(0));
+        ui.on_delete_record({
+            let deleted = deleted.clone();
+            move || deleted.set(deleted.get() + 1)
+        });
+
+        // 버튼의 정확한 위치는 글꼴에 따라 달라서, 있을 만한 범위를 훑으며 누른다.
+        // 테스트 환경에서는 메뉴 막대가 창 안에 그려져 그만큼 아래로 밀린다.
+        let scan = |xs: std::ops::Range<i32>, ys: std::ops::Range<i32>, done: &dyn Fn() -> bool| {
+            for y in ys.step_by(6) {
+                for x in xs.clone().step_by(6) {
+                    send_mouse_click(&ui, x as f32, y as f32);
+                    if done() {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+        let open = || scan(1036..1064, 20..110, &|| ui.get_confirm_delete());
+
+        assert!(open(), "머리글 오른쪽 끝의 삭제 아이콘을 누르면 확인 창이 떠야 한다");
+        assert_eq!(deleted.get(), 0, "아이콘을 누른 것만으로는 지우지 않는다");
+        send_mouse_click(&ui, 100.0, 600.0);
+        assert!(ui.get_confirm_delete() && deleted.get() == 0, "창 밖을 눌러도 닫히거나 지워지지 않는다");
+
+        // 창 아래쪽 버튼 줄을 왼쪽부터 훑으면 취소가 먼저 눌린다.
+        assert!(scan(560..730, 380..480, &|| !ui.get_confirm_delete()), "취소를 누르면 창이 닫혀야 한다");
+        assert_eq!(deleted.get(), 0, "취소하면 지우지 않는다");
+
+        assert!(open());
+        // 오른쪽부터 훑으면 삭제가 먼저 눌린다.
+        let pressed_delete = (380..480).step_by(6).any(|y| {
+            (560..730).rev().step_by(6).any(|x| {
+                send_mouse_click(&ui, x as f32, y as f32);
+                !ui.get_confirm_delete()
+            })
+        });
+        assert!(pressed_delete && deleted.get() == 1, "삭제를 누르면 창이 닫히고 한 번 지워야 한다");
+    }
+
+    /// 마우스 없이 키보드만으로 버튼을 누르고 확인 창을 닫을 수 있어야 한다.
+    #[test]
+    fn keyboard_reaches_buttons_and_dialogs() {
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        ui.set_selected_id("a".into());
+        ui.set_record_title("기록".into());
+        ui.show().unwrap();
+        let count = |n: &Rc<Cell<i32>>| {
+            let n = n.clone();
+            move || n.set(n.get() + 1)
+        };
+        let (started, deleted) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        ui.on_toggle_record(count(&started));
+        ui.on_delete_record(count(&deleted));
+
+        // 첫 Tab 은 사이드바의 녹음 버튼으로 간다.
+        send_key(&ui, Key::Tab);
+        send_key(&ui, " ");
+        assert_eq!(started.get(), 1, "Tab 으로 간 녹음 버튼을 Space 로 누를 수 있어야 한다");
+
+        ui.set_confirm_delete(true);
+        send_key(&ui, Key::Escape);
+        assert!(!ui.get_confirm_delete(), "Esc 로 확인 창이 닫혀야 한다");
+
+        // 확인 창이 떠 있으면 Tab 은 창 안의 버튼만 돈다: 취소, 삭제.
+        ui.set_confirm_delete(true);
+        send_key(&ui, Key::Tab);
+        send_key(&ui, " ");
+        assert!(!ui.get_confirm_delete() && deleted.get() == 0, "첫 Tab 은 취소 버튼이다");
+        assert_eq!(started.get(), 1, "창 뒤의 버튼은 눌리지 않는다");
+
+        ui.set_confirm_delete(true);
+        send_key(&ui, Key::Tab);
+        send_key(&ui, Key::Tab);
+        send_key(&ui, Key::Return);
+        assert!(!ui.get_confirm_delete() && deleted.get() == 1, "둘째 Tab 은 삭제 버튼이다");
+
+        // 창 안에서 Tab 을 계속 눌러도 뒤쪽으로 나가지 않는다.
+        ui.set_confirm_delete(true);
+        for _ in 0..7 {
+            send_key(&ui, Key::Tab);
+        }
+        send_key(&ui, " ");
+        assert_eq!(started.get(), 1, "Tab 이 창 밖으로 나가면 안 된다");
+    }
+
+    /// 그림만 있는 버튼도 화면 낭독기가 읽을 이름이 있고, 좁은 창에서도 받아쓴 글 자리가 남아야 한다.
+    #[test]
+    fn buttons_are_named_and_narrow_window_keeps_transcript() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(760.0, 480.0));
+        ui.set_selected_id("a".into());
+        ui.set_summary("요약".into());
+        ui.set_recording(true);
+        ui.show().unwrap();
+
+        for name in ["일시정지", "녹음 완료", "녹음 파일 가져오기…", "받아쓴 글 복사", "기록 삭제", "설정"] {
+            assert_eq!(ElementHandle::find_by_accessible_label(&ui, name).count(), 1, "{name} 버튼에 이름이 있어야 한다");
+        }
+
+        // 요약 복사 버튼은 요약 패널 오른쪽 위에 있다. 패널 왼쪽 끝은 그보다 패널 너비만큼 왼쪽이다.
+        let copy = ElementHandle::find_by_accessible_label(&ui, "요약 복사").next().unwrap();
+        let panel_right = copy.absolute_position().x + copy.size().width + 12.0;
+        assert!((panel_right - 760.0).abs() < 1.0, "요약 패널은 창 안에 있어야 한다: {panel_right}");
+        let transcript_copy = ElementHandle::find_by_accessible_label(&ui, "받아쓴 글 복사").next().unwrap();
+        assert!(transcript_copy.absolute_position().x < 760.0, "머리글 버튼이 창 밖으로 밀리면 안 된다");
+        // "AI 요약" 은 머리글 버튼과 요약 패널 제목 둘인데, 아래쪽이 패널 제목이다.
+        let title = ElementHandle::find_by_accessible_label(&ui, "AI 요약")
+            .max_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y));
+        let panel_left = title.expect("요약 패널 제목").absolute_position().x - 16.0;
+        assert!(panel_left - 264.0 >= 250.0, "좁은 창에서도 받아쓴 글 너비가 250 이상이어야 한다: {}", panel_left - 264.0);
+    }
+
+    /// 녹음 컨트롤러는 꺾이지 않고 움직인다: 녹음을 끝내면 바닥은 그대로 둔 채 줄어들고,
+    /// 빈 화면으로 갈 때는 가운데까지 곧은 대각선으로 간다.
+    #[test]
+    fn recorder_moves_in_one_motion() {
+        use i_slint_backend_testing::{ElementHandle, mock_elapsed_time};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        ui.set_selected_id("a".into());
+        ui.set_recording(true);
+        ui.show().unwrap();
+        let dock = ElementHandle::find_by_element_id(&ui, "AppWindow::dock").next().expect("녹음 컨트롤러");
+        // (왼쪽, 위, 아래)
+        let frame = |ms: u64| {
+            mock_elapsed_time(std::time::Duration::from_millis(ms));
+            let (p, s) = (dock.absolute_position(), dock.size());
+            (p.x, p.y, p.y + s.height)
+        };
+        frame(1000);
+
+        ui.set_recording(false);
+        let stop: Vec<_> = [0, 80, 80, 80, 400].map(frame).into();
+        assert!(stop[4].1 > stop[0].1 + 20.0, "녹음을 끝내면 카드가 낮아져야 한다: {stop:?}");
+        for f in &stop {
+            assert!((f.2 - stop[0].2).abs() < 0.5, "줄어드는 동안 바닥은 제자리여야 한다: {stop:?}");
+        }
+        assert!(stop[1].1 > stop[0].1 && stop[2].1 > stop[1].1 && stop[3].1 > stop[2].1, "처음부터 끝까지 고르게 줄어야 한다: {stop:?}");
+
+        ui.set_selected_id("".into());
+        let go: Vec<_> = [0, 80, 80, 80, 400].map(frame).into();
+        let (dx, dy) = (go[4].0 - go[0].0, go[4].1 - go[0].1);
+        assert!(dx > 300.0 && dy < -100.0, "가운데로 가야 한다: {go:?}");
+        for f in &go[1..4] {
+            let (px, py) = ((f.0 - go[0].0) / dx, (f.1 - go[0].1) / dy);
+            assert!(px > 0.0 && px < 1.0 && (px - py).abs() < 0.02, "가로와 세로가 같은 비율로 움직여야 대각선이다: {go:?}");
+        }
+    }
+
+    /// 목록의 행은 한 번 눌러 선택되고, 더 보기(…) 버튼이나 오른쪽 클릭 메뉴로 이름을 바꾸거나 지운다.
+    #[test]
+    fn sidebar_row_menu_renames_and_deletes() {
+        use i_slint_backend_testing::{ElementHandle, mock_elapsed_time};
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        let item = |id: &str, title: &str, live| RecordItem { id: id.into(), title: title.into(), live, ..Default::default() };
+        let records = vec![item("a", "첫째", false), item("b", "둘째", false), item("c", "셋째", true)];
+        ui.set_records(ModelRc::new(VecModel::from(records)));
+        ui.set_selected_id("a".into());
+        ui.show().unwrap();
+        ui.on_select({
+            let ui = ui.as_weak();
+            move |id| ui.unwrap().set_selected_id(id)
+        });
+        let deleted = Rc::new(Cell::new(0));
+        ui.on_delete_record({
+            let deleted = deleted.clone();
+            move || deleted.set(deleted.get() + 1)
+        });
+        let renamed = Rc::new(RefCell::new(Vec::new()));
+        ui.on_rename_record({
+            let renamed = renamed.clone();
+            move |id, title| renamed.borrow_mut().push((id.to_string(), title.to_string()))
+        });
+        let tick = || mock_elapsed_time(std::time::Duration::from_millis(600));
+        let row = |title: &str| {
+            let e = ElementHandle::find_by_accessible_label(&ui, title).find(|e| e.size().height > 50.0).expect("행");
+            (e.absolute_position(), e.size())
+        };
+        // 실제 마우스처럼 먼저 올려 두고 누른다.
+        let click = |x: f32, y: f32, button: PointerEventButton| {
+            let position = slint::LogicalPosition::new(x, y);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position, button });
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position, button });
+            tick();
+        };
+        // 메뉴는 누른 자리에 뜬다. 항목의 위치는 메뉴 안에서의 위치로 나오므로 뜬 자리를 더한다.
+        let menu_at = Cell::new((0.0, 0.0));
+        let open_more = |title: &str| {
+            let (p, s) = row(title);
+            click(p.x + s.width - 23.0, p.y + s.height / 2.0, PointerEventButton::Left);
+            menu_at.set((p.x + s.width - 38.0, p.y + s.height / 2.0 + 15.0));
+        };
+        let open_context = |title: &str| {
+            let (p, _) = row(title);
+            click(p.x + 40.0, p.y + 27.0, PointerEventButton::Right);
+            menu_at.set((p.x + 40.0, p.y + 27.0));
+        };
+        let choose = |label: &str| {
+            let e = ElementHandle::find_by_accessible_label(&ui, label).next().unwrap_or_else(|| panic!("메뉴에 {label} 이 있어야 한다"));
+            let (p, s, at) = (e.absolute_position(), e.size(), menu_at.get());
+            click(at.0 + p.x + s.width / 2.0, at.1 + p.y + s.height / 2.0, PointerEventButton::Left);
+        };
+
+        let (p, _) = row("둘째");
+        click(p.x + 40.0, p.y + 27.0, PointerEventButton::Left);
+        assert_eq!(ui.get_selected_id(), "b", "행을 한 번 누르면 선택돼야 한다");
+        click(p.x + 40.0, p.y - 27.0, PointerEventButton::Left);
+        assert_eq!(ui.get_selected_id(), "a", "다른 행도 한 번에 선택돼야 한다");
+
+        // 더 보기 → 이름 변경: 이름 칸이 열리고, 고쳐 쓰고 Enter 를 누르면 저장을 부른다.
+        open_more("둘째");
+        choose("이름 변경");
+        assert_eq!(ui.get_editing_id(), "b");
+        assert_eq!(ui.get_selected_id(), "a", "이름을 바꾼다고 선택이 바뀌지는 않는다");
+        send_key(&ui, "새");
+        send_key(&ui, Key::Return);
+        tick();
+        assert_eq!(ui.get_editing_id(), "", "Enter 로 이름 칸이 닫힌다");
+        assert_eq!(*renamed.borrow(), [("b".to_string(), "새".to_string())], "원래 이름을 지우고 새 이름으로 저장한다");
+
+        // Esc 는 저장하지 않는다.
+        open_more("둘째");
+        choose("이름 변경");
+        send_key(&ui, "버림");
+        send_key(&ui, Key::Escape);
+        tick();
+        assert_eq!(ui.get_editing_id(), "");
+        assert_eq!(renamed.borrow().len(), 1, "Esc 로 닫으면 저장하지 않는다");
+
+        // 오른쪽 클릭 → 삭제: 그 기록을 고른 뒤 확인 창을 띄운다.
+        open_context("둘째");
+        choose("삭제");
+        assert_eq!(ui.get_selected_id(), "b", "삭제를 고른 기록이 선택된다");
+        assert!(ui.get_confirm_delete(), "확인 창이 떠야 한다");
+        assert_eq!(deleted.get(), 0, "확인 전에는 지우지 않는다");
+        send_key(&ui, Key::Escape);
+        assert!(!ui.get_confirm_delete());
+
+        // 녹음 중인 기록은 삭제가 꺼져 있다.
+        open_more("셋째");
+        choose("삭제");
+        assert!(!ui.get_confirm_delete(), "녹음 중인 기록은 지울 수 없다");
     }
 }

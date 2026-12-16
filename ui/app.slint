@@ -34,19 +34,28 @@ export struct Speaker {
     parts: [Part],
 }
 
+// 확인 창이나 설정 창이 떠 있으면 뒤쪽 조작부는 키보드 포커스를 받지 않는다.
+global Ui {
+    in-out property <bool> modal;
+}
+
 global Theme {
     out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
     out property <color> bg: dark ? #1e1e20 : #ffffff;
     out property <color> sidebar: dark ? #252528 : #f4f4f5;
     out property <color> label: dark ? #f2f2f7 : #1d1d1f;
-    out property <color> secondary: dark ? #a1a1a8 : #6a6a6f;
+    out property <color> secondary: dark ? #adadb4 : #5c5c61;
     out property <color> separator: dark ? #38383a : #e5e5e7;
     out property <color> selection: dark ? #3a3a3e : #e3e3e6;
     out property <color> hover: dark ? #2e2e32 : #ebebee;
     out property <color> control: dark ? #343438 : #ededf0;
-    out property <color> rec: dark ? #ff6155 : #c8281c;
+    out property <color> rec: dark ? #ff8177 : #b3221a;
     out property <color> rec-fill: dark ? #d7362a : #c8281c;
-    out property <color> accent: dark ? #4c8dff : #0a5fd8;
+    out property <color> accent: dark ? #7fb0ff : #0a5fd8;
+    // 흰 글자를 올리는 강조 버튼의 바탕.
+    out property <color> accent-fill: dark ? #2b6be0 : #0a5fd8;
+    out property <color> card: dark ? #2e2e32 : #ffffff;
+    out property <color> paused: dark ? #ffb454 : #8f4a00;
     // 화자 색. 번호가 색 수를 넘으면 돌려 쓴다.
     out property <[color]> speakers: dark
         ? [#6aa9ff, #ffb454, #5fd38d, #ff7eb6, #c79bff, #4dd0e1, #f4d35e, #ff8a65]
@@ -62,7 +71,17 @@ component Btn inherits Rectangle {
     in property <color> fill: Theme.control;
     in property <color> ink: Theme.label;
     in property <length> font-size: 13px;
+    // 확인 창·설정 창 안의 버튼.
+    in property <bool> in-dialog;
+    property <bool> ring;
     callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.text;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
 
     height: 30px;
     min-width: label.preferred-width + 24px;
@@ -73,13 +92,41 @@ component Btn inherits Rectangle {
 
     label := Text {
         text: root.text;
+        // 이름은 버튼이 읽어 준다.
+        accessible-role: none;
         color: root.ink;
         font-size: root.font-size;
         font-weight: 500;
     }
 
     // 버튼을 누르면 입력 칸에 있던 포커스를 가져온다.
-    focus := FocusScope { }
+    focus := FocusScope {
+        enabled: root.enabled && (root.in-dialog || !Ui.modal);
+        focus-gained(reason) => {
+            root.ring = reason == FocusReason.tab-navigation;
+        }
+        focus-lost => {
+            root.ring = false;
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // 키보드로 옮겨 온 포커스를 보여 주는 테두리.
+    if root.ring: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.border-radius + 3px;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
 
     ta := TouchArea {
         enabled: root.enabled;
@@ -91,10 +138,371 @@ component Btn inherits Rectangle {
     }
 }
 
+// 아이콘만 있는 버튼. 무엇을 하는 버튼인지는 label 로 화면 낭독기에 알린다.
+component IconBtn inherits Rectangle {
+    in property <image> icon;
+    in property <string> label;
+    in property <bool> enabled: true;
+    in property <color> ink: Theme.label;
+    // 마우스가 올라와 있거나 키보드 포커스가 있다.
+    out property <bool> active: ta.has-hover || focus.has-focus;
+    // 확인 창·설정 창 안의 버튼.
+    in property <bool> in-dialog;
+    property <bool> ring;
+    callback clicked();
+
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    background: ta.pressed ? Theme.selection : ta.has-hover ? Theme.control : transparent;
+    opacity: enabled ? 1 : 0.4;
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    focus := FocusScope {
+        enabled: root.enabled && (root.in-dialog || !Ui.modal);
+        focus-gained(reason) => {
+            root.ring = reason == FocusReason.tab-navigation;
+        }
+        focus-lost => {
+            root.ring = false;
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // 키보드로 옮겨 온 포커스를 보여 주는 테두리.
+    if root.ring: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.border-radius + 3px;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
+
+    Image {
+        width: 18px;
+        height: 18px;
+        source: root.icon;
+        colorize: root.ink;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+}
+
+// 동그란 버튼. 안의 그림은 자식으로 넣는다.
+component RoundBtn inherits Rectangle {
+    in property <length> size: 48px;
+    in property <color> fill: Theme.control;
+    in property <bool> enabled: true;
+    in property <string> label;
+    // 확인 창·설정 창 안의 버튼.
+    in property <bool> in-dialog;
+    property <bool> ring;
+    callback clicked();
+
+    accessible-role: button;
+    accessible-label: root.label;
+    accessible-enabled: root.enabled;
+    accessible-action-default => {
+        root.clicked();
+    }
+
+    width: size;
+    height: size;
+    border-radius: size / 2;
+    background: ta.pressed ? fill.darker(20%) : ta.has-hover ? fill.brighter(10%) : fill;
+    opacity: enabled ? 1 : 0.45;
+    animate background {
+        duration: 120ms;
+    }
+
+    @children
+
+    focus := FocusScope {
+        enabled: root.enabled && (root.in-dialog || !Ui.modal);
+        focus-gained(reason) => {
+            root.ring = reason == FocusReason.tab-navigation;
+        }
+        focus-lost => {
+            root.ring = false;
+        }
+        key-pressed(event) => {
+            if event.text == " " || event.text == Key.Return {
+                root.clicked();
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    // 키보드로 옮겨 온 포커스를 보여 주는 테두리.
+    if root.ring: Rectangle {
+        x: -3px;
+        y: -3px;
+        width: root.width + 6px;
+        height: root.height + 6px;
+        border-radius: root.border-radius + 3px;
+        border-width: 2px;
+        border-color: Theme.accent;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            focus.focus();
+            root.clicked();
+        }
+    }
+}
+
+// 녹음 버튼: 고리 안의 빨간 원.
+component RecordBtn inherits Rectangle {
+    in property <length> size: 64px;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: size + 14px;
+    height: size + 14px;
+    border-radius: self.width / 2;
+    border-width: 2px;
+    border-color: Theme.rec.with-alpha(0.45);
+
+    RoundBtn {
+        size: root.size;
+        fill: Theme.rec-fill;
+        enabled: root.enabled;
+        label: "녹음 시작";
+        clicked => {
+            root.clicked();
+        }
+
+        Rectangle {
+            width: root.size * 0.34;
+            height: self.width;
+            border-radius: self.width / 2;
+            background: white;
+        }
+    }
+}
+
+// 녹음 컨트롤러: 대기 중에는 녹음 버튼, 녹음 중에는 시간·파형·일시정지/재개·완료.
+component Recorder inherits Rectangle {
+    in property <bool> recording;
+    in property <bool> paused;
+    in property <bool> finishing;
+    in property <string> elapsed;
+    in property <[float]> levels;
+    callback toggle-record();
+    callback toggle-pause();
+
+    // 빈 화면 가운데에 있을 때: 카드 없이 큰 녹음 버튼만 보인다.
+    in property <bool> big;
+
+    property <color> tone: root.paused ? Theme.paused : Theme.rec;
+
+    border-radius: 36px;
+    border-width: 1px;
+    border-color: root.big ? Theme.separator.with-alpha(0) : Theme.separator;
+    background: root.big ? Theme.card.with-alpha(0) : Theme.card;
+    // 사이드바 위에 떠 있는 느낌.
+    drop-shadow-blur: 18px;
+    drop-shadow-offset-y: 5px;
+    drop-shadow-color: root.big ? #00000000 : #00000038;
+    // 옮겨 가는 동안 카드 크기가 바뀌므로, 넘치는 내용은 잘라 낸다.
+    clip: true;
+    animate background, border-color, drop-shadow-color {
+        duration: 320ms;
+    }
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 10px;
+
+        // 자리 높이는 상태가 바뀌는 즉시 정해지고, 버튼만 그 안에서 서서히 커지거나 작아진다.
+        // 높이가 서서히 바뀌면 카드의 이동과 어긋난다.
+        if !root.recording: Rectangle {
+            height: root.big ? 98px : 78px;
+
+            RecordBtn {
+                size: root.big ? 84px : 64px;
+                animate size {
+                    duration: 320ms;
+                    easing: ease-in-out;
+                }
+                clicked => {
+                    root.toggle-record();
+                }
+            }
+        }
+
+        if !root.recording && !root.big: Text {
+            text: "녹음 시작";
+            accessible-role: none;
+            horizontal-alignment: center;
+            font-weight: 500;
+            color: Theme.secondary;
+        }
+
+        // 상태
+        if root.recording: HorizontalLayout {
+            alignment: center;
+            spacing: 6px;
+
+            VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: root.tone;
+                    // 녹음 중에는 깜빡인다.
+                    opacity: root.paused || root.finishing ? 1 : 0.35 + 0.65 * abs(sin(360deg * (animation-tick() / 1.6s)));
+                }
+            }
+
+            Text {
+                text: root.finishing ? "마무리하는 중" : root.paused ? "일시정지" : "녹음 중";
+                font-size: 12px;
+                font-weight: 600;
+                color: root.tone;
+            }
+        }
+
+        if root.recording: Text {
+            text: root.elapsed;
+            horizontal-alignment: center;
+            font-family: "Menlo";
+            font-size: 30px;
+            color: root.paused ? Theme.secondary : Theme.label;
+        }
+
+        // 마이크 입력 파형
+        if root.recording: HorizontalLayout {
+            height: 34px;
+            alignment: center;
+            spacing: 3px;
+
+            for level in root.levels: VerticalLayout {
+                alignment: center;
+
+                Rectangle {
+                    width: 3px;
+                    height: max(3px, 34px * level);
+                    border-radius: 1.5px;
+                    background: root.paused ? Theme.separator : Theme.rec;
+                    animate height {
+                        duration: 100ms;
+                    }
+                }
+            }
+        }
+
+        if root.recording: HorizontalLayout {
+            alignment: center;
+            spacing: 32px;
+            padding-top: 2px;
+
+            VerticalLayout {
+                spacing: 6px;
+
+                RoundBtn {
+                    enabled: !root.finishing;
+                    label: root.paused ? "재개" : "일시정지";
+                    clicked => {
+                        root.toggle-pause();
+                    }
+
+                    // 일시정지: 막대 둘. 재개: 빨간 원.
+                    if !root.paused: Rectangle {
+                        x: parent.width / 2 - 7px;
+                        width: 5px;
+                        height: 16px;
+                        border-radius: 1.5px;
+                        background: Theme.label;
+                    }
+
+                    if !root.paused: Rectangle {
+                        x: parent.width / 2 + 2px;
+                        width: 5px;
+                        height: 16px;
+                        border-radius: 1.5px;
+                        background: Theme.label;
+                    }
+
+                    if root.paused: Rectangle {
+                        width: 18px;
+                        height: 18px;
+                        border-radius: 9px;
+                        background: Theme.rec;
+                    }
+                }
+
+                Text {
+                    text: root.paused ? "재개" : "일시정지";
+                    accessible-role: none;
+                    horizontal-alignment: center;
+                    font-size: 11px;
+                    color: Theme.secondary;
+                }
+            }
+
+            VerticalLayout {
+                spacing: 6px;
+
+                RoundBtn {
+                    fill: Theme.rec-fill;
+                    enabled: !root.finishing;
+                    label: "녹음 완료";
+                    clicked => {
+                        root.toggle-record();
+                    }
+
+                    Rectangle {
+                        width: 16px;
+                        height: 16px;
+                        border-radius: 3px;
+                        background: white;
+                    }
+                }
+
+                Text {
+                    text: "완료";
+                    accessible-role: none;
+                    horizontal-alignment: center;
+                    font-size: 11px;
+                    color: Theme.secondary;
+                }
+            }
+        }
+    }
+}
+
 component Field inherits Rectangle {
     in-out property <string> text <=> input.text;
     in property <string> placeholder;
     in property <InputType> input-type: InputType.text;
+    callback accepted();
 
     height: 32px;
     border-radius: 7px;
@@ -118,6 +526,9 @@ component Field inherits Rectangle {
         single-line: true;
         color: Theme.label;
         input-type: root.input-type;
+        accepted => {
+            root.accepted();
+        }
     }
 }
 
@@ -149,8 +560,10 @@ export component AppWindow inherits Window {
     in property <bool> viewing-live;
     // 고른 기록이 파일을 받아쓰는 중이다.
     in property <bool> viewing-importing;
+    in property <bool> paused;
     in property <string> elapsed: "00:00";
-    in property <float> level;
+    // 최근 마이크 입력 크기 (0..1). 녹음 컨트롤러의 파형.
+    in property <[float]> levels;
     in property <string> status;
 
     in-out property <bool> settings-open;
@@ -159,9 +572,13 @@ export component AppWindow inherits Window {
     in property <bool> claude-ok;
 
     callback toggle-record();
+    callback toggle-pause();
     callback import-file();
     callback select(id: string);
     callback rename(title: string);
+    callback rename-record(id: string, title: string);
+    // 사이드바에서 이름을 고치는 중인 기록. 비어 있으면 없다.
+    in-out property <string> editing-id;
     callback rename-speaker(key: string, name: string);
     callback delete-record();
     callback summarize();
@@ -173,10 +590,145 @@ export component AppWindow inherits Window {
     callback claude-check();
     callback dismiss-status();
 
-    property <bool> confirm-delete;
+    // 삭제 확인 창이 떠 있다.
+    in-out property <bool> confirm-delete;
+    // 고른 기록도 없고 녹음 중도 아닌 빈 화면.
+    property <bool> empty: root.selected-id == "" && !root.recording;
+    property <bool> modal: root.confirm-delete || root.settings-open;
+    changed modal => {
+        Ui.modal = self.modal;
+    }
+    // 고른 기록을 지울 수 있다.
+    property <bool> can-delete: root.selected-id != "" && !root.viewing-live && !root.viewing-importing;
+    // 받아쓴 글의 글자 크기. 보기 메뉴에서 바꾼다.
+    property <length> text-size: 15px;
+
+    MenuBar {
+        Menu {
+            title: "파일";
+
+            MenuItem {
+                title: "새 녹음";
+                shortcut: @keys(Control + "n");
+                enabled: !root.modal && !root.recording;
+                activated => {
+                    root.toggle-record();
+                }
+            }
+
+            MenuItem {
+                title: "녹음 완료";
+                shortcut: @keys(Control + "s");
+                enabled: !root.modal && root.recording && !root.finishing;
+                activated => {
+                    root.toggle-record();
+                }
+            }
+
+            MenuItem {
+                title: root.paused ? "재개" : "일시정지";
+                shortcut: @keys(Control + Shift + "p");
+                enabled: !root.modal && root.recording && !root.finishing;
+                activated => {
+                    root.toggle-pause();
+                }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                title: "녹음 파일 가져오기…";
+                shortcut: @keys(Control + "o");
+                enabled: !root.modal;
+                activated => {
+                    root.import-file();
+                }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                title: "기록 삭제";
+                enabled: !root.modal && root.can-delete;
+                activated => {
+                    root.confirm-delete = true;
+                }
+            }
+
+            MenuItem {
+                title: "설정…";
+                role: preferences;
+                enabled: !root.modal;
+                activated => {
+                    root.open-settings();
+                }
+            }
+        }
+
+        Menu {
+            title: "편집";
+
+            MenuItem {
+                title: "받아쓴 글 복사";
+                shortcut: @keys(Control + Shift + "c");
+                enabled: root.selected-id != "";
+                activated => {
+                    root.copy-transcript();
+                }
+            }
+
+            MenuItem {
+                title: "요약 복사";
+                enabled: root.selected-id != "" && root.summary != "";
+                activated => {
+                    root.copy-summary();
+                }
+            }
+
+            MenuSeparator { }
+
+            MenuItem {
+                title: "AI 요약";
+                shortcut: @keys(Control + "r");
+                enabled: !root.modal && root.selected-id != "" && !root.summarizing;
+                activated => {
+                    root.summarize();
+                }
+            }
+        }
+
+        Menu {
+            title: "보기";
+
+            MenuItem {
+                title: "글자 크게";
+                shortcut: @keys(Control + "+");
+                enabled: root.text-size < 24px;
+                activated => {
+                    root.text-size += 1px;
+                }
+            }
+
+            MenuItem {
+                title: "글자 작게";
+                shortcut: @keys(Control + "-");
+                enabled: root.text-size > 13px;
+                activated => {
+                    root.text-size -= 1px;
+                }
+            }
+
+            MenuItem {
+                title: "기본 크기";
+                shortcut: @keys(Control + "0");
+                activated => {
+                    root.text-size = 15px;
+                }
+            }
+        }
+    }
     property <bool> following;
     property <bool> at-bottom: list.content-y <= list.visible-height - list.content-height + 120px;
-    property <string> record-label: root.finishing ? "마무리하는 중…" : root.recording ? "■  녹음 완료  " + root.elapsed : "●  녹음 시작";
 
     // 녹음 중인 기록을 열 때 부른다. 새 글이 붙는 대로 맨 아래를 따라간다.
     public function follow-live() {
@@ -198,102 +750,256 @@ export component AppWindow inherits Window {
         }
     }
 
+    // 목록에서 다른 기록의 삭제를 누르면, 그 기록이 선택된 뒤에 확인 창을 띄운다.
+    property <bool> delete-after-select;
     changed selected-id => {
-        root.confirm-delete = false;
+        root.confirm-delete = root.delete-after-select;
+        root.delete-after-select = false;
     }
 
     // 입력 칸 밖을 누르면 포커스가 여기로 옮겨 와, 입력 칸의 포커스가 풀린다.
-    focus-sink := FocusScope { }
+    focus-sink := FocusScope {
+        focus-on-tab-navigation: false;
+    }
 
-    HorizontalLayout {
-        // 사이드바: 녹음 버튼과 기록 목록
+    // 녹음 컨트롤러. 빈 화면에서는 오른쪽 가운데에 있다가, 녹음을 시작하거나 기록을 열면
+    // 사이드바 아래로 옮겨 가 떠 있는다. Tab 이 여기서 시작하도록 본문보다 앞에 둔다.
+    // 사이드바 바탕은 그보다 먼저 그려 컨트롤러를 가리지 않게 한다.
+    Rectangle {
+        x: 0px;
+        width: 264px;
+        background: Theme.sidebar;
+    }
+
+    dock := Recorder {
+        big: root.empty;
+        recording: root.recording;
+        paused: root.paused;
+        finishing: root.finishing;
+        elapsed: root.elapsed;
+        levels: root.levels;
+        // 위치와 크기를 따로 움직이면 서로 어긋나 꺾여 보인다. 진행도 하나(0: 사이드바 아래, 1: 가운데)와
+        // 높이만 같은 시간·같은 곡선으로 움직이고, 나머지는 거기서 계산한다.
+        property <float> to-center: root.empty ? 1 : 0;
+        property <length> h: self.preferred-height;
+        animate to-center, h {
+            duration: 320ms;
+            easing: ease-in-out;
+        }
+        width: 240px + (126px - 240px) * self.to-center;
+        height: self.h;
+        x: 12px + (264px + (main.width - 264px - 126px) / 2 - 12px) * self.to-center;
+        y: main.height - self.h - 12px + (12px - (main.height - self.h) / 2) * self.to-center;
+        toggle-record => {
+            root.toggle-record();
+        }
+        toggle-pause => {
+            root.toggle-pause();
+        }
+    }
+
+    main := HorizontalLayout {
+        // 창 크기가 이 레이아웃에서 나오지 않게 한다. 요약 패널 너비가 창 너비를 따라가기 때문이다.
+        x: 0px;
+        // 사이드바: 가져오기·설정과 기록 목록. 아래에는 녹음 컨트롤러가 떠 있다.
         Rectangle {
             width: 264px;
-            background: Theme.sidebar;
 
             VerticalLayout {
                 padding: 12px;
                 spacing: 10px;
 
-                Btn {
-                    height: 44px;
-                    text: root.record-label;
-                    font-size: 15px;
-                    enabled: !root.finishing;
-                    fill: Theme.rec-fill;
-                    ink: white;
-                    clicked => {
-                        root.toggle-record();
-                    }
-                }
+                HorizontalLayout {
+                    spacing: 6px;
 
-                // 마이크 입력 크기
-                Rectangle {
-                    height: 4px;
-                    border-radius: 2px;
-                    background: Theme.separator;
-                    opacity: root.recording ? 1 : 0;
-
-                    Rectangle {
-                        x: 0;
-                        width: parent.width * clamp(root.level, 0, 1);
-                        border-radius: 2px;
-                        background: Theme.rec;
-                        animate width {
-                            duration: 150ms;
+                    Btn {
+                        horizontal-stretch: 1;
+                        text: "녹음 파일 가져오기…";
+                        clicked => {
+                            root.import-file();
                         }
                     }
-                }
 
-                Btn {
-                    text: "녹음 파일 가져오기";
-                    clicked => {
-                        root.import-file();
+                    IconBtn {
+                        icon: @image-url("icons/settings.svg");
+                        label: "설정";
+                        ink: Theme.secondary;
+                        clicked => {
+                            root.open-settings();
+                        }
                     }
                 }
 
                 ListView {
-                    for r in root.records: Rectangle {
+                    vertical-stretch: 1;
+
+                    for r in root.records: root-row := Rectangle {
                         height: 54px;
                         border-radius: 8px;
                         background: r.id == root.selected-id ? Theme.selection : row-ta.has-hover ? Theme.hover : transparent;
 
-                        row-ta := TouchArea {
-                            clicked => {
-                                focus-sink.focus();
+                        accessible-role: list-item;
+                        accessible-label: r.title;
+                        accessible-action-default => {
+                            root.select(r.id);
+                        }
+
+                        property <bool> ring;
+                        // 녹음·받아쓰는 중인 기록은 지울 수 없다.
+                        property <bool> deletable: !r.live && !r.importing;
+                        property <bool> editing: r.id == root.editing-id;
+                        // 더 보기(…) 버튼은 선택된 행이거나, 마우스를 올렸거나, 키보드로 옮겨 왔을 때만 보인다.
+                        property <bool> show-more: !self.editing && (r.id == root.selected-id || row-ta.has-hover || more.active);
+
+                        function ask-delete() {
+                            if r.id == root.selected-id {
+                                root.confirm-delete = true;
+                            } else {
+                                root.delete-after-select = true;
                                 root.select(r.id);
                             }
                         }
 
+                        // 오른쪽 클릭이나 더 보기 버튼으로 여는 메뉴.
+                        ctx := ContextMenuArea {
+                            enabled: !Ui.modal;
+
+                            Menu {
+                                MenuItem {
+                                    title: "이름 변경";
+                                    activated => {
+                                        root.editing-id = r.id;
+                                    }
+                                }
+
+                                MenuItem {
+                                    title: "삭제";
+                                    enabled: root-row.deletable;
+                                    activated => {
+                                        root-row.ask-delete();
+                                    }
+                                }
+                            }
+
+                            // 이 안에 있어야 오른쪽 클릭이 메뉴로 간다.
+                            row-ta := TouchArea {
+                                mouse-cursor: pointer;
+                                clicked => {
+                                    focus-sink.focus();
+                                    root.select(r.id);
+                                }
+                            }
+                        }
+
+                        FocusScope {
+                            enabled: !Ui.modal;
+                            // 클릭은 아래의 행이 받는다. 여기서 포커스를 가져가면 첫 클릭이 먹힌다.
+                            focus-on-click: false;
+                            focus-gained(reason) => {
+                                parent.ring = reason == FocusReason.tab-navigation;
+                            }
+                            focus-lost => {
+                                parent.ring = false;
+                            }
+                            key-pressed(event) => {
+                                if event.text == " " || event.text == Key.Return {
+                                    root.select(r.id);
+                                    return accept;
+                                }
+                                return reject;
+                            }
+                        }
+
+                        if self.ring: Rectangle {
+                            border-radius: parent.border-radius;
+                            border-width: 2px;
+                            border-color: Theme.accent;
+                        }
+
                         VerticalLayout {
                             padding-left: 10px;
-                            padding-right: 10px;
+                            padding-right: parent.show-more ? 42px : 10px;
                             alignment: center;
                             spacing: 4px;
 
-                            Text {
+                            if !root-row.editing: Text {
                                 text: r.title;
                                 overflow: elide;
                                 font-weight: 500;
                                 color: Theme.label;
                             }
 
+                            // 이름 변경: Enter 나 다른 곳을 누르면 저장, Esc 는 취소.
+                            if root-row.editing: Rectangle {
+                                height: 22px;
+                                border-radius: 5px;
+                                border-width: 1px;
+                                border-color: Theme.accent;
+                                background: Theme.bg;
+
+                                TextInput {
+                                    x: 5px;
+                                    width: parent.width - 10px;
+                                    height: parent.height;
+                                    vertical-alignment: center;
+                                    single-line: true;
+                                    text: r.title;
+                                    font-weight: 500;
+                                    color: Theme.label;
+                                    accessible-label: "기록 이름";
+                                    init => {
+                                        self.focus();
+                                        self.select-all();
+                                    }
+                                    function commit() {
+                                        if root.editing-id == r.id {
+                                            root.editing-id = "";
+                                            root.rename-record(r.id, self.text);
+                                        }
+                                    }
+                                    accepted => {
+                                        self.commit();
+                                    }
+                                    changed has-focus => {
+                                        if !self.has-focus {
+                                            self.commit();
+                                        }
+                                    }
+                                    key-pressed(event) => {
+                                        if event.text == Key.Escape {
+                                            root.editing-id = "";
+                                            return accept;
+                                        }
+                                        return reject;
+                                    }
+                                }
+                            }
+
                             Text {
-                                text: r.live ? "● 녹음 중" : r.importing ? "받아쓰는 중…" : r.meta;
+                                text: r.live ? (root.paused ? "일시정지" : "● 녹음 중") : r.importing ? "받아쓰는 중…" : r.meta;
                                 font-size: 11px;
-                                color: r.live ? Theme.rec : r.importing ? Theme.accent : Theme.secondary;
+                                color: r.live ? (root.paused ? Theme.paused : Theme.rec) : r.importing ? Theme.accent : Theme.secondary;
+                            }
+                        }
+
+                        // 자리는 늘 그대로 두고 투명도만 바꾼다. 마우스를 올릴 때 자리가 생기고 없어지면 눌리지 않는다.
+                        more := IconBtn {
+                            x: parent.width - 30px - 8px;
+                            opacity: parent.show-more ? 1 : 0;
+                            enabled: !parent.editing;
+                            icon: @image-url("icons/more.svg");
+                            label: r.title + " 더 보기";
+                            ink: Theme.secondary;
+                            clicked => {
+                                ctx.show({ x: self.x, y: self.y + self.height });
                             }
                         }
                     }
                 }
 
-                Btn {
-                    text: "설정";
-                    fill: Theme.sidebar;
-                    ink: Theme.secondary;
-                    clicked => {
-                        root.open-settings();
-                    }
+                // 떠 있는 녹음 컨트롤러가 목록 끝을 가리지 않게 그만큼 비운다.
+                Rectangle {
+                    height: root.empty ? 0px : dock.height;
                 }
             }
         }
@@ -301,45 +1007,15 @@ export component AppWindow inherits Window {
         Rectangle {
             horizontal-stretch: 1;
 
-            // 고른 기록이 없을 때
-            if root.selected-id == "": VerticalLayout {
-                alignment: center;
-                spacing: 16px;
-
+            // 고른 기록이 없을 때. 가운데의 녹음 버튼은 떠 있는 녹음 컨트롤러(dock)다.
+            if root.selected-id == "": Rectangle {
                 Text {
+                    y: parent.height / 2 + 63px + 8px;
+                    width: parent.width;
                     text: "녹음을 시작하면 말하는 대로 글이 나타납니다";
                     horizontal-alignment: center;
                     font-size: 17px;
                     color: Theme.secondary;
-                }
-
-                HorizontalLayout {
-                    alignment: center;
-
-                    Btn {
-                        height: 48px;
-                        width: 200px;
-                        text: root.record-label;
-                        font-size: 16px;
-                        enabled: !root.finishing;
-                        fill: Theme.rec-fill;
-                        ink: white;
-                        clicked => {
-                            root.toggle-record();
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    alignment: center;
-
-                    Btn {
-                        width: 200px;
-                        text: "녹음 파일 가져오기";
-                        clicked => {
-                            root.import-file();
-                        }
-                    }
                 }
             }
 
@@ -363,15 +1039,16 @@ export component AppWindow inherits Window {
                             font-size: 20px;
                             font-weight: 600;
                             color: Theme.label;
+                            enabled: !Ui.modal;
                             edited => {
                                 root.rename(self.text);
                             }
                         }
 
                         Text {
-                            text: root.viewing-live ? "● 녹음 중 · " + root.elapsed : root.viewing-importing ? "파일을 받아쓰는 중…" : root.record-meta;
+                            text: root.viewing-live ? (root.paused ? "일시정지 · " : "● 녹음 중 · ") + root.elapsed : root.viewing-importing ? "파일을 받아쓰는 중…" : root.record-meta;
                             font-size: 12px;
-                            color: root.viewing-live ? Theme.rec : Theme.secondary;
+                            color: root.viewing-live ? (root.paused ? Theme.paused : Theme.rec) : Theme.secondary;
                         }
                     }
 
@@ -384,29 +1061,27 @@ export component AppWindow inherits Window {
                             Btn {
                                 text: root.summarizing ? "요약하는 중…" : "AI 요약";
                                 enabled: !root.summarizing;
-                                fill: Theme.accent;
+                                fill: Theme.accent-fill;
                                 ink: white;
                                 clicked => {
                                     root.summarize();
                                 }
                             }
 
-                            Btn {
-                                text: "복사";
+                            IconBtn {
+                                icon: @image-url("icons/copy.svg");
+                                label: "받아쓴 글 복사";
                                 clicked => {
                                     root.copy-transcript();
                                 }
                             }
 
-                            Btn {
-                                text: root.confirm-delete ? "정말 삭제" : "삭제";
-                                enabled: !root.viewing-live && !root.viewing-importing;
-                                ink: Theme.rec;
+                            IconBtn {
+                                icon: @image-url("icons/trash.svg");
+                                label: "기록 삭제";
+                                enabled: root.can-delete;
                                 clicked => {
-                                    if (root.confirm-delete) {
-                                        root.delete-record();
-                                    }
-                                    root.confirm-delete = !root.confirm-delete;
+                                    root.confirm-delete = true;
                                 }
                             }
                         }
@@ -446,7 +1121,7 @@ export component AppWindow inherits Window {
                             width: 132px;
                             border-radius: 5px;
                             border-width: 1px;
-                            border-color: name-input.has-focus ? Theme.accent : transparent;
+                            border-color: name-input.has-focus ? Theme.accent : Theme.separator;
                             background: name-input.has-focus ? Theme.bg : name-ta.has-hover ? Theme.hover : transparent;
 
                             name-ta := TouchArea {
@@ -465,6 +1140,8 @@ export component AppWindow inherits Window {
                                 text: sp.name;
                                 font-weight: 600;
                                 color: Theme.speaker(i);
+                                enabled: !Ui.modal;
+                                accessible-label: "화자 이름";
                                 edited => {
                                     root.rename-speaker(sp.key, self.text);
                                 }
@@ -567,7 +1244,7 @@ export component AppWindow inherits Window {
                                     Text {
                                         text: line.text;
                                         wrap: word-wrap;
-                                        font-size: 15px;
+                                        font-size: root.text-size;
                                         color: Theme.label;
                                     }
                                 }
@@ -581,7 +1258,7 @@ export component AppWindow inherits Window {
                         }
 
                         if root.viewing-live && !root.following: Btn {
-                            y: parent.height - self.height - 14px;
+                            y: parent.height - self.height - 14px - (toast.visible ? toast.height + 8px : 0px);
                             width: self.min-width;
                             text: "↓ 최신으로";
                             clicked => {
@@ -591,7 +1268,8 @@ export component AppWindow inherits Window {
                     }
 
                     if root.summary != "" || root.summarizing: Rectangle {
-                        width: 380px;
+                        // 창이 좁으면 요약을 줄여 받아쓴 글 자리를 남긴다.
+                        width: clamp((root.width - 264px) * 0.42, 220px, 380px);
                         background: Theme.sidebar;
 
                         VerticalLayout {
@@ -610,8 +1288,9 @@ export component AppWindow inherits Window {
                                     vertical-alignment: center;
                                 }
 
-                                Btn {
-                                    text: "복사";
+                                IconBtn {
+                                    icon: @image-url("icons/copy.svg");
+                                    label: "요약 복사";
                                     enabled: root.summary != "";
                                     clicked => {
                                         root.copy-summary();
@@ -632,7 +1311,8 @@ export component AppWindow inherits Window {
                                     read-only: true;
                                     single-line: false;
                                     wrap: word-wrap;
-                                    font-size: 14px;
+                                    enabled: !Ui.modal;
+                                    font-size: root.text-size - 1px;
                                     color: root.summary == "" ? Theme.secondary : Theme.label;
                                 }
                             }
@@ -642,7 +1322,8 @@ export component AppWindow inherits Window {
             }
 
             // 오류·안내. 누르면 닫힌다.
-            if root.status != "": Rectangle {
+            toast := Rectangle {
+                visible: root.status != "";
                 x: 16px;
                 y: parent.height - self.height - 14px;
                 width: parent.width - 32px;
@@ -667,6 +1348,82 @@ export component AppWindow inherits Window {
         }
     }
 
+    // 삭제 확인
+    if root.confirm-delete: Rectangle {
+        background: #00000066;
+
+        // 뒤쪽 클릭을 막는다.
+        TouchArea { }
+
+        Rectangle {
+            width: 380px;
+            height: confirm-card.preferred-height;
+            border-radius: 12px;
+            background: Theme.sidebar;
+
+            // Esc 로 취소한다.
+            FocusScope {
+                focus-on-tab-navigation: false;
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.confirm-delete = false;
+                        return accept;
+                    }
+                    return reject;
+                }
+
+            confirm-card := VerticalLayout {
+                padding: 22px;
+                spacing: 8px;
+
+                Text {
+                    text: "이 기록을 삭제할까요?";
+                    font-size: 16px;
+                    font-weight: 600;
+                    color: Theme.label;
+                }
+
+                Text {
+                    text: "\u{201c}" + root.record-title + "\u{201d} 의 받아쓴 글과 요약이 모두 지워지며 되돌릴 수 없습니다.";
+                    wrap: word-wrap;
+                    color: Theme.secondary;
+                }
+
+                Rectangle {
+                    height: 8px;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    Btn {
+                        text: "취소";
+                        in-dialog: true;
+                        clicked => {
+                            root.confirm-delete = false;
+                        }
+                    }
+
+                    Btn {
+                        text: "삭제";
+                        in-dialog: true;
+                        fill: Theme.rec-fill;
+                        ink: white;
+                        clicked => {
+                            root.confirm-delete = false;
+                            root.delete-record();
+                        }
+                    }
+                }
+            }
+            }
+        }
+    }
+
     if root.settings-open: Rectangle {
         background: #00000066;
 
@@ -678,6 +1435,20 @@ export component AppWindow inherits Window {
             height: card.preferred-height;
             border-radius: 12px;
             background: Theme.sidebar;
+
+            // Esc 로 닫는다.
+            FocusScope {
+                focus-on-tab-navigation: false;
+                init => {
+                    self.focus();
+                }
+                key-pressed(event) => {
+                    if event.text == Key.Escape {
+                        root.settings-open = false;
+                        return accept;
+                    }
+                    return reject;
+                }
 
             card := VerticalLayout {
                 padding: 22px;
@@ -699,6 +1470,9 @@ export component AppWindow inherits Window {
                     text: root.api-key;
                     placeholder: "console.soniox.com 에서 발급한 키";
                     input-type: InputType.password;
+                    accepted => {
+                        root.save-settings(self.text);
+                    }
                 }
 
                 Rectangle {
@@ -718,11 +1492,12 @@ export component AppWindow inherits Window {
                         text: root.claude-status;
                         wrap: word-wrap;
                         vertical-alignment: center;
-                        color: root.claude-ok ? Theme.label : Theme.rec;
+                        color: Theme.label;
                     }
 
                     if !root.claude-ok: Btn {
                         text: "Claude 로그인";
+                        in-dialog: true;
                         clicked => {
                             root.claude-login();
                         }
@@ -730,6 +1505,7 @@ export component AppWindow inherits Window {
 
                     Btn {
                         text: "다시 확인";
+                        in-dialog: true;
                         clicked => {
                             root.claude-check();
                         }
@@ -746,6 +1522,7 @@ export component AppWindow inherits Window {
 
                     Btn {
                         text: "닫기";
+                        in-dialog: true;
                         clicked => {
                             root.settings-open = false;
                         }
@@ -753,13 +1530,15 @@ export component AppWindow inherits Window {
 
                     Btn {
                         text: "저장";
-                        fill: Theme.accent;
+                        in-dialog: true;
+                        fill: Theme.accent-fill;
                         ink: white;
                         clicked => {
                             root.save-settings(key.text);
                         }
                     }
                 }
+            }
             }
         }
     }

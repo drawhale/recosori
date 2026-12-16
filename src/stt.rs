@@ -7,6 +7,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::sync::mpsc;
+
+use crate::audio::Frame;
+use crate::log;
 use tokio::time::{Instant, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
@@ -42,7 +45,7 @@ enum Fail {
 }
 
 /// `audio` 로 들어오는 모노 s16le 를 받아쓴다. 보내는 쪽이 drop 되면 마무리하고 `Done` 을 낸다.
-pub async fn run(key: String, sample_rate: u32, mut audio: mpsc::Receiver<Vec<u8>>, emit: impl Fn(Event)) {
+pub async fn run(key: String, sample_rate: u32, mut audio: mpsc::Receiver<Frame>, emit: impl Fn(Event)) {
     let url = std::env::var("RECOSORI_STT_URL").unwrap_or_else(|_| URL.into());
     let mut backoff = 1;
     // 지금까지 보낸 오디오. 다시 연결하면 서버의 시각이 0 부터라서, 그만큼 더해 준다.
@@ -52,12 +55,26 @@ pub async fn run(key: String, sample_rate: u32, mut audio: mpsc::Receiver<Vec<u8
         let started = Instant::now();
         match session(&url, &key, sample_rate, &mut audio, &mut sent_bytes, &emit).await {
             Ok(()) => return emit(Event::Done(None)),
-            Err(Fail::Fatal(e)) => return emit(Event::Done(Some(e))),
+            Err(Fail::Fatal(e)) => {
+                log::error("stt_fatal", json!({ "reason": e, "session_s": started.elapsed().as_secs() }));
+                return emit(Event::Done(Some(e)));
+            }
             Err(Fail::Retry(e)) => {
+                log::warn(
+                    "stt_reconnect",
+                    json!({
+                        "reason": e,
+                        "session_s": started.elapsed().as_secs(),
+                        "backoff_s": backoff,
+                        "sent_audio_ms": sent_bytes * 1000 / (sample_rate as u64 * 2),
+                        "recording_stopped": audio.is_closed(),
+                    }),
+                );
                 // 녹음이 이미 끝났는데도 계속 연결이 안 되면 포기한다.
                 if audio.is_closed() {
                     failed_after_stop += 1;
                     if failed_after_stop >= 2 {
+                        log::error("stt_gave_up", json!({ "reason": e }));
                         return emit(Event::Done(Some(format!("연결이 끊겨 마지막 구간을 받아쓰지 못했습니다 ({e})"))));
                     }
                 }
@@ -76,7 +93,7 @@ async fn session(
     url: &str,
     key: &str,
     sample_rate: u32,
-    audio: &mut mpsc::Receiver<Vec<u8>>,
+    audio: &mut mpsc::Receiver<Frame>,
     sent_bytes: &mut u64,
     emit: &impl Fn(Event),
 ) -> Result<(), Fail> {
@@ -105,6 +122,7 @@ async fn session(
     });
     sink.send(Message::text(config.to_string())).await.map_err(|e| Fail::Retry(e.to_string()))?;
     emit(Event::Status(String::new()));
+    log::trail("stt_connected", json!({ "offset_ms": offset_ms }));
 
     // 연결이 끊기면 pending 은 다시 오지 않는다. 화면에 보이던 글자가 사라지지 않게 확정으로 넘긴다.
     let mut pending = String::new();
@@ -122,10 +140,11 @@ async fn session(
         tokio::select! {
             chunk = audio.recv(), if finish_by.is_none() => {
                 let message = match chunk {
-                    Some(chunk) => {
+                    Some(Frame::Audio(chunk)) => {
                         *sent_bytes += chunk.len() as u64;
                         Message::binary(chunk)
                     }
+                    Some(Frame::Finalize) => Message::text(r#"{"type":"finalize"}"#),
                     None => {
                         finish_by = Some(Instant::now() + FINISH_WAIT);
                         Message::text("")
@@ -156,6 +175,10 @@ async fn session(
                 };
                 if let Some(code) = res.error_code {
                     let message = format!("Soniox 오류 {code}: {}", res.error_message.unwrap_or_default());
+                    log::trail(
+                        "stt_server_error",
+                        json!({ "code": code, "error_type": res.error_type, "message": message, "request_id": res.request_id }),
+                    );
                     return Err(match code {
                         // 413 은 한 연결의 최대 길이(300분)를 채운 것. 새 연결로 이어 간다.
                         408 | 413 | 429 | 500..=599 => lost(&mut pending, message),
@@ -182,7 +205,9 @@ struct Response {
     #[serde(default)]
     finished: bool,
     error_code: Option<u32>,
+    error_type: Option<String>,
     error_message: Option<String>,
+    request_id: Option<String>,
 }
 
 #[derive(Deserialize)]

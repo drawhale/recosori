@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- macOS 앱 아이콘: 1024 캔버스 안의 824 몸체. scripts/icon.sh 가 AppIcon.icns 로 만든다. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#3b3b41"/><stop offset="1" stop-color="#19191c"/></linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".22"/><stop offset=".5" stop-color="#fff" stop-opacity=".05"/><stop offset="1" stop-color="#fff" stop-opacity=".08"/></linearGradient>
+    <linearGradient id="red" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ff7466"/><stop offset="1" stop-color="#e2382b"/></linearGradient>
+    <filter id="shadow" x="-10%" y="-10%" width="120%" height="125%"><feGaussianBlur in="SourceAlpha" stdDeviation="10"/><feOffset dy="10"/><feComponentTransfer><feFuncA type="linear" slope=".3"/></feComponentTransfer><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)" filter="url(#shadow)"/>
+  <rect x="103" y="103" width="818" height="818" rx="182" fill="none" stroke="url(#edge)" stroke-width="6"/>
+  <g transform="translate(100 100) scale(.8047)">
+    <g fill="url(#red)"><rect x="176" y="432" width="56" height="160" rx="28"/><rect x="264" y="342" width="56" height="340" rx="28"/><rect x="352" y="252" width="56" height="520" rx="28"/><rect x="440" y="372" width="56" height="280" rx="28"/></g>
+    <g fill="#fff"><rect x="552" y="364" width="296" height="56" rx="28"/><rect x="552" y="484" width="296" height="56" rx="28" opacity=".82"/><rect x="552" y="604" width="180" height="56" rx="28" opacity=".58"/></g>
+  </g>
+</svg>
