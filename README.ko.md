@@ -131,12 +131,11 @@ src/
   log.rs       문제만 남기는 로컬 로그
 ui/app.slint   UI 전체
 scripts/       bundle.sh (.app 만들기), icon.sh
-docs/decisions.md   제품 결정 기록: 이유와 검토한 대안 포함
 ```
 
 ## 기여
 
-이슈와 풀 리퀘스트를 환영합니다. PR 을 열기 전에 `cargo test` 를 돌려 주세요. 이전 결정을 뒤집는 변경이라면 [`docs/decisions.md`](docs/decisions.md) 에 한 줄 남겨 주세요.
+이슈와 풀 리퀘스트를 환영합니다. PR 을 열기 전에 `cargo test` 를 돌려 주세요.
 
 ## 라이선스
 

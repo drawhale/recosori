@@ -131,12 +131,11 @@ src/
   log.rs       problem-only local logging
 ui/app.slint   the whole UI
 scripts/       bundle.sh (builds the .app), icon.sh
-docs/decisions.md   every product decision, with reasons and the alternatives considered
 ```
 
 ## Contributing
 
-Issues and pull requests are welcome. Please run `cargo test` before opening a PR. If a change reverses an earlier product decision, add a line to [`docs/decisions.md`](docs/decisions.md).
+Issues and pull requests are welcome. Please run `cargo test` before opening a PR.
 
 ## License
 

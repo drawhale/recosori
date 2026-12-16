@@ -3,3 +3,11 @@
 .env
 .DS_Store
 .claude/settings.local.json
+
+# 개인 문서(결정 기록, 개발 사용량 기록)와 사용량 측정 스크립트·커밋 훅. 로컬에만 둔다.
+/docs/
+/scripts/usage.py
+/scripts/git-hooks/
+
+# 아이콘 시안. 로컬에만 둔다.
+/design/
