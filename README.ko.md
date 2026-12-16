@@ -9,6 +9,11 @@
 </p>
 
 <p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="라이선스: MIT"></a>
+  <a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" height="20" alt="Made with Slint"></a>
+</p>
+
+<p align="center">
   <a href="README.md">English</a> · <b>한국어</b>
 </p>
 
@@ -135,4 +140,6 @@ docs/decisions.md   제품 결정 기록: 이유와 검토한 대안 포함
 
 ## 라이선스
 
-아직 라이선스를 정하지 않았습니다. 라이선스가 추가되기 전까지 모든 권리는 저작자에게 있습니다.
+Recosori 는 [MIT 라이선스](LICENSE)로 배포합니다.
+
+UI 는 [Slint](https://slint.dev) 로 만들었고, Slint 는 [Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md) 으로 씁니다. 위의 "Made with Slint" 배지가 이 라이선스가 요구하는 표시입니다. 직접 빌드해 배포한다면 이 표시를 유지하거나, Slint 의 다른 라이선스를 따라 주세요.

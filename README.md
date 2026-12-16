@@ -9,6 +9,11 @@
 </p>
 
 <p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://slint.dev"><img src="https://raw.githubusercontent.com/slint-ui/slint/master/logo/MadeWithSlint-logo-whitebg.png" height="20" alt="Made with Slint"></a>
+</p>
+
+<p align="center">
   <b>English</b> · <a href="README.ko.md">한국어</a>
 </p>
 
@@ -135,4 +140,6 @@ Issues and pull requests are welcome. Please run `cargo test` before opening a P
 
 ## License
 
-No license has been chosen yet. Until one is added, all rights are reserved by the author.
+Recosori is released under the [MIT License](LICENSE).
+
+The UI is built with [Slint](https://slint.dev), which is used under the [Slint Royalty-free Desktop, Mobile, and Web Applications License 2.0](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md). The "Made with Slint" badge above is the attribution that license requires. If you distribute your own build, keep that attribution, or follow one of Slint's other licenses.
