@@ -19,9 +19,17 @@ const KEEPALIVE: Duration = Duration::from_secs(5);
 /// 스트림 끝을 알린 뒤 마지막 응답을 기다리는 시간.
 const FINISH_WAIT: Duration = Duration::from_secs(15);
 
+/// 확정된 토큰. 시각은 녹음 시작 기준이고, 모르면 둘 다 0.
+pub struct Final {
+    pub text: String,
+    pub speaker: Option<String>,
+    pub start_ms: u64,
+    pub end_ms: u64,
+}
+
 pub enum Event {
     /// `finals` 는 새로 확정된 토큰(`<end>` 는 발화 끝), `pending` 은 아직 바뀔 수 있는 뒷부분 전체.
-    Tokens { finals: Vec<String>, pending: String },
+    Tokens { finals: Vec<Final>, pending: String, pending_speaker: Option<String> },
     /// 연결 상태 안내. 빈 문자열이면 정상.
     Status(String),
     /// 받아쓰기가 끝났다. `Some` 이면 오류로 끝난 것.
@@ -37,10 +45,12 @@ enum Fail {
 pub async fn run(key: String, sample_rate: u32, mut audio: mpsc::Receiver<Vec<u8>>, emit: impl Fn(Event)) {
     let url = std::env::var("RECOSORI_STT_URL").unwrap_or_else(|_| URL.into());
     let mut backoff = 1;
+    // 지금까지 보낸 오디오. 다시 연결하면 서버의 시각이 0 부터라서, 그만큼 더해 준다.
+    let mut sent_bytes = 0u64;
     let mut failed_after_stop = 0;
     loop {
         let started = Instant::now();
-        match session(&url, &key, sample_rate, &mut audio, &emit).await {
+        match session(&url, &key, sample_rate, &mut audio, &mut sent_bytes, &emit).await {
             Ok(()) => return emit(Event::Done(None)),
             Err(Fail::Fatal(e)) => return emit(Event::Done(Some(e))),
             Err(Fail::Retry(e)) => {
@@ -67,8 +77,10 @@ async fn session(
     key: &str,
     sample_rate: u32,
     audio: &mut mpsc::Receiver<Vec<u8>>,
+    sent_bytes: &mut u64,
     emit: &impl Fn(Event),
 ) -> Result<(), Fail> {
+    let offset_ms = *sent_bytes * 1000 / (sample_rate as u64 * 2);
     let mut request = url.into_client_request().map_err(|e| Fail::Fatal(e.to_string()))?;
     let auth = format!("Bearer {key}").parse().map_err(|_| Fail::Fatal("API 키 형식이 올바르지 않습니다".into()))?;
     request.headers_mut().insert(AUTHORIZATION, auth);
@@ -89,6 +101,7 @@ async fn session(
         "num_channels": 1,
         "language_hints": ["ko", "en"],
         "enable_endpoint_detection": true,
+        "enable_speaker_diarization": true,
     });
     sink.send(Message::text(config.to_string())).await.map_err(|e| Fail::Retry(e.to_string()))?;
     emit(Event::Status(String::new()));
@@ -97,7 +110,8 @@ async fn session(
     let mut pending = String::new();
     let lost = |pending: &mut String, e: String| {
         if !pending.is_empty() {
-            emit(Event::Tokens { finals: vec![std::mem::take(pending)], pending: String::new() });
+            let text = Final { text: std::mem::take(pending), speaker: None, start_ms: 0, end_ms: 0 };
+            emit(Event::Tokens { finals: vec![text], pending: String::new(), pending_speaker: None });
         }
         Fail::Retry(e)
     };
@@ -108,7 +122,10 @@ async fn session(
         tokio::select! {
             chunk = audio.recv(), if finish_by.is_none() => {
                 let message = match chunk {
-                    Some(chunk) => Message::binary(chunk),
+                    Some(chunk) => {
+                        *sent_bytes += chunk.len() as u64;
+                        Message::binary(chunk)
+                    }
                     None => {
                         finish_by = Some(Instant::now() + FINISH_WAIT);
                         Message::text("")
@@ -145,10 +162,10 @@ async fn session(
                         _ => Fail::Fatal(message),
                     });
                 }
-                let (finals, rest) = split_tokens(res.tokens);
+                let (finals, rest, pending_speaker) = split_tokens(res.tokens, offset_ms);
                 pending = rest;
                 if !finals.is_empty() || !pending.is_empty() || res.finished {
-                    emit(Event::Tokens { finals, pending: pending.clone() });
+                    emit(Event::Tokens { finals, pending: pending.clone(), pending_speaker });
                 }
                 if res.finished {
                     return Ok(());
@@ -173,19 +190,31 @@ struct Token {
     text: String,
     #[serde(default)]
     is_final: bool,
+    speaker: Option<String>,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
 }
 
-fn split_tokens(tokens: Vec<Token>) -> (Vec<String>, String) {
+/// (확정 토큰, 확정 전 글, 확정 전 글의 첫 화자).
+fn split_tokens(tokens: Vec<Token>, offset_ms: u64) -> (Vec<Final>, String, Option<String>) {
     let mut finals = Vec::new();
     let mut pending = String::new();
+    let mut pending_speaker = None;
     for t in tokens {
         if t.is_final {
-            finals.push(t.text);
+            let (start_ms, end_ms) = match (t.start_ms, t.end_ms) {
+                (Some(start), Some(end)) => (start + offset_ms, end + offset_ms),
+                _ => (0, 0),
+            };
+            finals.push(Final { text: t.text, speaker: t.speaker, start_ms, end_ms });
         } else {
+            if pending.is_empty() {
+                pending_speaker = t.speaker;
+            }
             pending.push_str(&t.text);
         }
     }
-    (finals, pending)
+    (finals, pending, pending_speaker)
 }
 
 #[cfg(test)]
@@ -195,14 +224,17 @@ mod tests {
     #[test]
     fn splits_final_and_pending() {
         let res: Response = serde_json::from_str(
-            r#"{"tokens":[{"text":"안녕","is_final":true,"confidence":0.9},{"text":"<end>","is_final":true},
-                          {"text":" hel","is_final":false},{"text":"lo","is_final":false}],
+            r#"{"tokens":[{"text":"안녕","is_final":true,"confidence":0.9,"speaker":"1","start_ms":100,"end_ms":400},
+                          {"text":"<end>","is_final":true},
+                          {"text":" hel","is_final":false,"speaker":"2"},{"text":"lo","is_final":false,"speaker":"2"}],
                 "final_audio_proc_ms":760,"total_audio_proc_ms":900}"#,
         )
         .unwrap();
-        let (finals, pending) = split_tokens(res.tokens);
-        assert_eq!(finals, ["안녕", "<end>"]);
-        assert_eq!(pending, " hello");
+        let (finals, pending, pending_speaker) = split_tokens(res.tokens, 60_000);
+        assert_eq!(finals.iter().map(|f| f.text.as_str()).collect::<Vec<_>>(), ["안녕", "<end>"]);
+        assert_eq!((finals[0].speaker.as_deref(), finals[0].start_ms, finals[0].end_ms), (Some("1"), 60_100, 60_400));
+        assert_eq!((finals[1].start_ms, finals[1].end_ms), (0, 0));
+        assert_eq!((pending.as_str(), pending_speaker.as_deref()), (" hello", Some("2")));
         assert!(!res.finished);
     }
 

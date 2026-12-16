@@ -1,17 +1,48 @@
 //! 기록 저장소. 기록 하나가 폴더 하나다:
 //! `~/Library/Application Support/Recosori/records/<id>/{meta.json, transcript.txt, summary.txt}`
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize, Clone)]
+#[derive(Serialize, Deserialize, Clone, Default)]
 pub struct Meta {
     pub title: String,
     /// 녹음을 시작한 시각 (유닉스 초).
     pub created: i64,
     pub duration_secs: u64,
+    /// 화자 라벨("1", "2", ...) → 사용자가 붙인 이름.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub speakers: HashMap<String, String>,
+}
+
+/// 받아쓴 문단 하나. 파일에는 `[시작ms-끝ms|화자] 문단` 한 줄로 적는다.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Line {
+    pub start_ms: u64,
+    pub end_ms: u64,
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+impl Line {
+    pub fn encode(&self) -> String {
+        format!("[{}-{}|{}] {}\n", self.start_ms, self.end_ms, self.speaker.as_deref().unwrap_or(""), self.text)
+    }
+
+    fn decode(line: &str) -> Self {
+        let plain = || Self { text: line.to_string(), ..Self::default() };
+        let Some((head, text)) = line.strip_prefix('[').and_then(|r| r.split_once("] ")) else { return plain() };
+        let Some((range, speaker)) = head.split_once('|') else {
+            // 화자 분리 이전 형식: `[mm:ss] 문단` 또는 `[h:mm:ss] 문단`.
+            let Some(secs) = head.split(':').try_fold(0u64, |acc, part| Some(acc * 60 + part.parse::<u64>().ok()?)) else { return plain() };
+            return Self { start_ms: secs * 1000, end_ms: secs * 1000, speaker: None, text: text.to_string() };
+        };
+        let Some((Ok(start_ms), Ok(end_ms))) = range.split_once('-').map(|(s, e)| (s.parse(), e.parse())) else { return plain() };
+        Self { start_ms, end_ms, speaker: (!speaker.is_empty()).then(|| speaker.to_string()), text: text.to_string() }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -67,16 +98,9 @@ pub fn save_meta(id: &str, meta: &Meta) -> std::io::Result<()> {
     fs::write(dir(id).join("meta.json"), serde_json::to_vec_pretty(meta)?)
 }
 
-/// 받아쓴 글을 (시각, 문단) 목록으로 읽는다. 파일의 한 줄은 `[mm:ss] 문단`.
-pub fn read_lines(id: &str) -> Vec<(String, String)> {
+pub fn read_lines(id: &str) -> Vec<Line> {
     let text = fs::read_to_string(dir(id).join("transcript.txt")).unwrap_or_default();
-    text.lines()
-        .filter(|l| !l.is_empty())
-        .map(|l| match l.strip_prefix('[').and_then(|r| r.split_once("] ")) {
-            Some((time, body)) => (time.to_string(), body.to_string()),
-            None => (String::new(), l.to_string()),
-        })
-        .collect()
+    text.lines().filter(|l| !l.is_empty()).map(Line::decode).collect()
 }
 
 pub fn read_summary(id: &str) -> String {
@@ -89,4 +113,20 @@ pub fn save_summary(id: &str, summary: &str) -> std::io::Result<()> {
 
 pub fn delete(id: &str) -> std::io::Result<()> {
     fs::remove_dir_all(dir(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_round_trips() {
+        let line = Line { start_ms: 12_300, end_ms: 18_450, speaker: Some("2".into()), text: "안녕 [hello] world".into() };
+        assert_eq!(Line::decode(line.encode().trim_end()), line);
+        let unknown = Line { speaker: None, ..line };
+        assert_eq!(Line::decode(unknown.encode().trim_end()), unknown);
+        assert_eq!(Line::decode("머리말 없는 줄").text, "머리말 없는 줄");
+        let old = Line::decode("[1:02:03] 예전 형식");
+        assert_eq!((old.start_ms, old.speaker.as_deref(), old.text.as_str()), (3_723_000, None, "예전 형식"));
+    }
 }

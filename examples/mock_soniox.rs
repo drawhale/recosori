@@ -61,9 +61,15 @@ async fn main() {
                             return;
                         }
                         // 바뀔 수 있는 글자를 먼저 보이고, 이어서 확정한다.
-                        let pending = json!({"tokens": [{"text": SENTENCES[0], "is_final": false}]});
-                        let mut tokens: Vec<_> = SENTENCES.iter().map(|s| json!({"text": s, "is_final": true})).collect();
-                        tokens.push(json!({"text": format!(" ({n})"), "is_final": true}));
+                        // 화자 셋이 돌아가며 말하고, 3번 화자는 가끔만 말한다.
+                        let speaker = if n % 7 == 6 { "3" } else if n % 2 == 0 { "1" } else { "2" };
+                        let (start, end) = (n as u64 * 3000, n as u64 * 3000 + 2500);
+                        let pending = json!({"tokens": [{"text": SENTENCES[0], "is_final": false, "speaker": speaker}]});
+                        let mut tokens: Vec<_> = SENTENCES
+                            .iter()
+                            .map(|s| json!({"text": s, "is_final": true, "speaker": speaker, "start_ms": start, "end_ms": end}))
+                            .collect();
+                        tokens.push(json!({"text": format!(" ({n})"), "is_final": true, "speaker": speaker, "start_ms": end, "end_ms": end}));
                         tokens.push(json!({"text": "<end>", "is_final": true}));
                         for body in [pending, json!({"tokens": tokens})] {
                             if ws.send(Message::text(body.to_string())).await.is_err() {

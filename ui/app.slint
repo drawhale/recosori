@@ -6,12 +6,32 @@ export struct RecordItem {
     meta: string,
     // 지금 녹음 중인 기록.
     live: bool,
+    // 가져온 파일을 받아쓰는 중인 기록.
+    importing: bool,
 }
 
 // 받아쓴 문단 하나.
 export struct Line {
     time: string,
     text: string,
+    // 화자 목록에서의 번호. 화자를 모르면 -1.
+    speaker: int,
+}
+
+// 화자의 발언 구간. start/len 은 전체 길이 대비 비율(0..1).
+export struct Part {
+    start: float,
+    len: float,
+}
+
+export struct Speaker {
+    // Soniox 가 붙인 라벨 ("1", "2", ...). 이름을 바꿀 때 쓴다.
+    key: string,
+    name: string,
+    // 전체 발언 중 비중 ("42%") 과 발언 시간 ("03:12").
+    share: string,
+    time: string,
+    parts: [Part],
 }
 
 global Theme {
@@ -27,6 +47,13 @@ global Theme {
     out property <color> rec: dark ? #ff6155 : #c8281c;
     out property <color> rec-fill: dark ? #d7362a : #c8281c;
     out property <color> accent: dark ? #4c8dff : #0a5fd8;
+    // 화자 색. 번호가 색 수를 넘으면 돌려 쓴다.
+    out property <[color]> speakers: dark
+        ? [#6aa9ff, #ffb454, #5fd38d, #ff7eb6, #c79bff, #4dd0e1, #f4d35e, #ff8a65]
+        : [#0a5fd8, #b25e00, #1a7f45, #c2255c, #6f42c1, #00707f, #8a6d00, #c2410c];
+    pure public function speaker(index: int) -> color {
+        return self.speakers[Math.mod(index, self.speakers.length)];
+    }
 }
 
 component Btn inherits Rectangle {
@@ -51,10 +78,14 @@ component Btn inherits Rectangle {
         font-weight: 500;
     }
 
+    // 버튼을 누르면 입력 칸에 있던 포커스를 가져온다.
+    focus := FocusScope { }
+
     ta := TouchArea {
         enabled: root.enabled;
         mouse-cursor: pointer;
         clicked => {
+            focus.focus();
             root.clicked();
         }
     }
@@ -105,6 +136,9 @@ export component AppWindow inherits Window {
     in-out property <string> record-title;
     in property <string> record-meta;
     in property <[Line]> lines;
+    in property <[Speaker]> speakers;
+    // 타임라인 아래 눈금 (처음, 1/4, 절반, 3/4, 끝).
+    in property <[string]> ticks;
     in property <string> summary;
     in property <bool> summarizing;
 
@@ -113,6 +147,8 @@ export component AppWindow inherits Window {
     in property <bool> finishing;
     // 고른 기록이 지금 녹음 중인 기록이다.
     in property <bool> viewing-live;
+    // 고른 기록이 파일을 받아쓰는 중이다.
+    in property <bool> viewing-importing;
     in property <string> elapsed: "00:00";
     in property <float> level;
     in property <string> status;
@@ -123,8 +159,10 @@ export component AppWindow inherits Window {
     in property <bool> claude-ok;
 
     callback toggle-record();
+    callback import-file();
     callback select(id: string);
     callback rename(title: string);
+    callback rename-speaker(key: string, name: string);
     callback delete-record();
     callback summarize();
     callback copy-transcript();
@@ -163,6 +201,9 @@ export component AppWindow inherits Window {
     changed selected-id => {
         root.confirm-delete = false;
     }
+
+    // 입력 칸 밖을 누르면 포커스가 여기로 옮겨 와, 입력 칸의 포커스가 풀린다.
+    focus-sink := FocusScope { }
 
     HorizontalLayout {
         // 사이드바: 녹음 버튼과 기록 목록
@@ -204,6 +245,13 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                Btn {
+                    text: "녹음 파일 가져오기";
+                    clicked => {
+                        root.import-file();
+                    }
+                }
+
                 ListView {
                     for r in root.records: Rectangle {
                         height: 54px;
@@ -212,6 +260,7 @@ export component AppWindow inherits Window {
 
                         row-ta := TouchArea {
                             clicked => {
+                                focus-sink.focus();
                                 root.select(r.id);
                             }
                         }
@@ -230,9 +279,9 @@ export component AppWindow inherits Window {
                             }
 
                             Text {
-                                text: r.live ? "● 녹음 중" : r.meta;
+                                text: r.live ? "● 녹음 중" : r.importing ? "받아쓰는 중…" : r.meta;
                                 font-size: 11px;
-                                color: r.live ? Theme.rec : Theme.secondary;
+                                color: r.live ? Theme.rec : r.importing ? Theme.accent : Theme.secondary;
                             }
                         }
                     }
@@ -280,6 +329,18 @@ export component AppWindow inherits Window {
                         }
                     }
                 }
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Btn {
+                        width: 200px;
+                        text: "녹음 파일 가져오기";
+                        clicked => {
+                            root.import-file();
+                        }
+                    }
+                }
             }
 
             VerticalLayout {
@@ -308,7 +369,7 @@ export component AppWindow inherits Window {
                         }
 
                         Text {
-                            text: root.viewing-live ? "● 녹음 중 · " + root.elapsed : root.record-meta;
+                            text: root.viewing-live ? "● 녹음 중 · " + root.elapsed : root.viewing-importing ? "파일을 받아쓰는 중…" : root.record-meta;
                             font-size: 12px;
                             color: root.viewing-live ? Theme.rec : Theme.secondary;
                         }
@@ -339,7 +400,7 @@ export component AppWindow inherits Window {
 
                             Btn {
                                 text: root.confirm-delete ? "정말 삭제" : "삭제";
-                                enabled: !root.viewing-live;
+                                enabled: !root.viewing-live && !root.viewing-importing;
                                 ink: Theme.rec;
                                 clicked => {
                                     if (root.confirm-delete) {
@@ -353,6 +414,115 @@ export component AppWindow inherits Window {
                 }
 
                 Rectangle {
+                    height: 1px;
+                    background: Theme.separator;
+                }
+
+                // 화자별 발언 비중과 발언 시점
+                if root.speakers.length > 0: VerticalLayout {
+                    padding-left: 20px;
+                    padding-right: 20px;
+                    padding-top: 10px;
+                    padding-bottom: 6px;
+                    spacing: 4px;
+
+                    for sp[i] in root.speakers: HorizontalLayout {
+                        height: 26px;
+                        spacing: 10px;
+
+                        VerticalLayout {
+                            alignment: center;
+
+                            Rectangle {
+                                width: 10px;
+                                height: 10px;
+                                border-radius: 5px;
+                                background: Theme.speaker(i);
+                            }
+                        }
+
+                        // 누르면 이름을 고칠 수 있다.
+                        Rectangle {
+                            width: 132px;
+                            border-radius: 5px;
+                            border-width: 1px;
+                            border-color: name-input.has-focus ? Theme.accent : transparent;
+                            background: name-input.has-focus ? Theme.bg : name-ta.has-hover ? Theme.hover : transparent;
+
+                            name-ta := TouchArea {
+                                mouse-cursor: text;
+                                clicked => {
+                                    name-input.focus();
+                                }
+                            }
+
+                            name-input := TextInput {
+                                x: 6px;
+                                width: parent.width - 12px;
+                                height: parent.height;
+                                vertical-alignment: center;
+                                single-line: true;
+                                text: sp.name;
+                                font-weight: 600;
+                                color: Theme.speaker(i);
+                                edited => {
+                                    root.rename-speaker(sp.key, self.text);
+                                }
+                                accepted => {
+                                    focus-sink.focus();
+                                }
+                            }
+                        }
+
+                        Text {
+                            width: 92px;
+                            text: sp.share + " · " + sp.time;
+                            font-size: 12px;
+                            color: Theme.secondary;
+                            vertical-alignment: center;
+                        }
+
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+
+                            Rectangle {
+                                height: 12px;
+                                border-radius: 3px;
+                                background: Theme.control;
+                                clip: true;
+
+                                for part in sp.parts: Rectangle {
+                                    x: part.start * parent.width;
+                                    width: max(2px, part.len * parent.width);
+                                    background: Theme.speaker(i);
+                                }
+                            }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        height: 14px;
+                        spacing: 10px;
+
+                        Rectangle {
+                            width: 10px + 10px + 132px + 10px + 92px;
+                        }
+
+                        Rectangle {
+                            horizontal-stretch: 1;
+
+                            for tick[j] in root.ticks: Text {
+                                x: j == 0 ? 0px : j == root.ticks.length - 1 ? parent.width - self.width : parent.width * j / (root.ticks.length - 1) - self.width / 2;
+                                text: tick;
+                                font-size: 10px;
+                                color: Theme.secondary;
+                            }
+                        }
+                    }
+                }
+
+                if root.speakers.length > 0: Rectangle {
                     height: 1px;
                     background: Theme.separator;
                 }
@@ -383,18 +553,29 @@ export component AppWindow inherits Window {
                                     vertical-alignment: top;
                                 }
 
-                                Text {
+                                VerticalLayout {
                                     horizontal-stretch: 1;
-                                    text: line.text;
-                                    wrap: word-wrap;
-                                    font-size: 15px;
-                                    color: Theme.label;
+                                    spacing: 3px;
+
+                                    if line.speaker >= 0: Text {
+                                        text: root.speakers[line.speaker].name;
+                                        font-size: 12px;
+                                        font-weight: 600;
+                                        color: Theme.speaker(line.speaker);
+                                    }
+
+                                    Text {
+                                        text: line.text;
+                                        wrap: word-wrap;
+                                        font-size: 15px;
+                                        color: Theme.label;
+                                    }
                                 }
                             }
                         }
 
                         if root.lines.length == 0: Text {
-                            text: root.viewing-live ? "듣고 있습니다…" : "받아쓴 내용이 없습니다";
+                            text: root.viewing-live ? "듣고 있습니다…" : root.viewing-importing ? "파일을 받아쓰는 중입니다. 끝나면 여기에 나타납니다." : "받아쓴 내용이 없습니다";
                             font-size: 15px;
                             color: Theme.secondary;
                         }
