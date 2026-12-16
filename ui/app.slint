@@ -1,0 +1,585 @@
+import { ListView, ScrollView, Palette } from "std-widgets.slint";
+
+export struct RecordItem {
+    id: string,
+    title: string,
+    meta: string,
+    // 지금 녹음 중인 기록.
+    live: bool,
+}
+
+// 받아쓴 문단 하나.
+export struct Line {
+    time: string,
+    text: string,
+}
+
+global Theme {
+    out property <bool> dark: Palette.color-scheme == ColorScheme.dark;
+    out property <color> bg: dark ? #1e1e20 : #ffffff;
+    out property <color> sidebar: dark ? #252528 : #f4f4f5;
+    out property <color> label: dark ? #f2f2f7 : #1d1d1f;
+    out property <color> secondary: dark ? #a1a1a8 : #6a6a6f;
+    out property <color> separator: dark ? #38383a : #e5e5e7;
+    out property <color> selection: dark ? #3a3a3e : #e3e3e6;
+    out property <color> hover: dark ? #2e2e32 : #ebebee;
+    out property <color> control: dark ? #343438 : #ededf0;
+    out property <color> rec: dark ? #ff6155 : #c8281c;
+    out property <color> rec-fill: dark ? #d7362a : #c8281c;
+    out property <color> accent: dark ? #4c8dff : #0a5fd8;
+}
+
+component Btn inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    in property <color> fill: Theme.control;
+    in property <color> ink: Theme.label;
+    in property <length> font-size: 13px;
+    callback clicked();
+
+    height: 30px;
+    min-width: label.preferred-width + 24px;
+    horizontal-stretch: 0;
+    border-radius: 7px;
+    background: ta.pressed ? fill.darker(15%) : ta.has-hover ? fill.darker(6%) : fill;
+    opacity: enabled ? 1 : 0.45;
+
+    label := Text {
+        text: root.text;
+        color: root.ink;
+        font-size: root.font-size;
+        font-weight: 500;
+    }
+
+    ta := TouchArea {
+        enabled: root.enabled;
+        mouse-cursor: pointer;
+        clicked => {
+            root.clicked();
+        }
+    }
+}
+
+component Field inherits Rectangle {
+    in-out property <string> text <=> input.text;
+    in property <string> placeholder;
+    in property <InputType> input-type: InputType.text;
+
+    height: 32px;
+    border-radius: 7px;
+    border-width: 1px;
+    border-color: input.has-focus ? Theme.accent : Theme.separator;
+    background: Theme.bg;
+
+    if input.text == "": Text {
+        x: 10px;
+        height: parent.height;
+        text: root.placeholder;
+        color: Theme.secondary;
+        vertical-alignment: center;
+    }
+
+    input := TextInput {
+        x: 10px;
+        width: parent.width - 20px;
+        height: parent.height;
+        vertical-alignment: center;
+        single-line: true;
+        color: Theme.label;
+        input-type: root.input-type;
+    }
+}
+
+export component AppWindow inherits Window {
+    title: "Recosori";
+    preferred-width: 1080px;
+    preferred-height: 720px;
+    min-width: 760px;
+    min-height: 480px;
+    background: Theme.bg;
+    default-font-size: 13px;
+
+    in property <[RecordItem]> records;
+    // 비어 있으면 고른 기록이 없다.
+    in property <string> selected-id;
+    in-out property <string> record-title;
+    in property <string> record-meta;
+    in property <[Line]> lines;
+    in property <string> summary;
+    in property <bool> summarizing;
+
+    in property <bool> recording;
+    // 녹음을 끝내고 마지막 받아쓰기를 기다리는 중.
+    in property <bool> finishing;
+    // 고른 기록이 지금 녹음 중인 기록이다.
+    in property <bool> viewing-live;
+    in property <string> elapsed: "00:00";
+    in property <float> level;
+    in property <string> status;
+
+    in-out property <bool> settings-open;
+    in property <string> api-key;
+    in property <string> claude-status;
+    in property <bool> claude-ok;
+
+    callback toggle-record();
+    callback select(id: string);
+    callback rename(title: string);
+    callback delete-record();
+    callback summarize();
+    callback copy-transcript();
+    callback copy-summary();
+    callback open-settings();
+    callback save-settings(api-key: string);
+    callback claude-login();
+    callback claude-check();
+    callback dismiss-status();
+
+    property <bool> confirm-delete;
+    property <bool> following;
+    property <bool> at-bottom: list.content-y <= list.visible-height - list.content-height + 120px;
+    property <string> record-label: root.finishing ? "마무리하는 중…" : root.recording ? "■  녹음 완료  " + root.elapsed : "●  녹음 시작";
+
+    // 녹음 중인 기록을 열 때 부른다. 새 글이 붙는 대로 맨 아래를 따라간다.
+    public function follow-live() {
+        root.following = true;
+    }
+
+    // 지난 기록을 열 때 부른다.
+    public function to-top() {
+        root.following = false;
+        list.content-y = 0px;
+    }
+
+    // 사용자가 위로 올려 읽는 동안은 멈추고, 맨 아래로 돌아오면 다시 따라간다.
+    Timer {
+        interval: 100ms;
+        running: root.following;
+        triggered => {
+            list.content-y = min(0px, list.visible-height - list.content-height);
+        }
+    }
+
+    changed selected-id => {
+        root.confirm-delete = false;
+    }
+
+    HorizontalLayout {
+        // 사이드바: 녹음 버튼과 기록 목록
+        Rectangle {
+            width: 264px;
+            background: Theme.sidebar;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 10px;
+
+                Btn {
+                    height: 44px;
+                    text: root.record-label;
+                    font-size: 15px;
+                    enabled: !root.finishing;
+                    fill: Theme.rec-fill;
+                    ink: white;
+                    clicked => {
+                        root.toggle-record();
+                    }
+                }
+
+                // 마이크 입력 크기
+                Rectangle {
+                    height: 4px;
+                    border-radius: 2px;
+                    background: Theme.separator;
+                    opacity: root.recording ? 1 : 0;
+
+                    Rectangle {
+                        x: 0;
+                        width: parent.width * clamp(root.level, 0, 1);
+                        border-radius: 2px;
+                        background: Theme.rec;
+                        animate width {
+                            duration: 150ms;
+                        }
+                    }
+                }
+
+                ListView {
+                    for r in root.records: Rectangle {
+                        height: 54px;
+                        border-radius: 8px;
+                        background: r.id == root.selected-id ? Theme.selection : row-ta.has-hover ? Theme.hover : transparent;
+
+                        row-ta := TouchArea {
+                            clicked => {
+                                root.select(r.id);
+                            }
+                        }
+
+                        VerticalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            alignment: center;
+                            spacing: 4px;
+
+                            Text {
+                                text: r.title;
+                                overflow: elide;
+                                font-weight: 500;
+                                color: Theme.label;
+                            }
+
+                            Text {
+                                text: r.live ? "● 녹음 중" : r.meta;
+                                font-size: 11px;
+                                color: r.live ? Theme.rec : Theme.secondary;
+                            }
+                        }
+                    }
+                }
+
+                Btn {
+                    text: "설정";
+                    fill: Theme.sidebar;
+                    ink: Theme.secondary;
+                    clicked => {
+                        root.open-settings();
+                    }
+                }
+            }
+        }
+
+        Rectangle {
+            horizontal-stretch: 1;
+
+            // 고른 기록이 없을 때
+            if root.selected-id == "": VerticalLayout {
+                alignment: center;
+                spacing: 16px;
+
+                Text {
+                    text: "녹음을 시작하면 말하는 대로 글이 나타납니다";
+                    horizontal-alignment: center;
+                    font-size: 17px;
+                    color: Theme.secondary;
+                }
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    Btn {
+                        height: 48px;
+                        width: 200px;
+                        text: root.record-label;
+                        font-size: 16px;
+                        enabled: !root.finishing;
+                        fill: Theme.rec-fill;
+                        ink: white;
+                        clicked => {
+                            root.toggle-record();
+                        }
+                    }
+                }
+            }
+
+            VerticalLayout {
+                visible: root.selected-id != "";
+
+                HorizontalLayout {
+                    padding-left: 20px;
+                    padding-right: 16px;
+                    padding-top: 14px;
+                    padding-bottom: 12px;
+                    spacing: 8px;
+
+                    VerticalLayout {
+                        horizontal-stretch: 1;
+                        spacing: 4px;
+
+                        TextInput {
+                            text <=> root.record-title;
+                            single-line: true;
+                            font-size: 20px;
+                            font-weight: 600;
+                            color: Theme.label;
+                            edited => {
+                                root.rename(self.text);
+                            }
+                        }
+
+                        Text {
+                            text: root.viewing-live ? "● 녹음 중 · " + root.elapsed : root.record-meta;
+                            font-size: 12px;
+                            color: root.viewing-live ? Theme.rec : Theme.secondary;
+                        }
+                    }
+
+                    VerticalLayout {
+                        alignment: center;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+
+                            Btn {
+                                text: root.summarizing ? "요약하는 중…" : "AI 요약";
+                                enabled: !root.summarizing;
+                                fill: Theme.accent;
+                                ink: white;
+                                clicked => {
+                                    root.summarize();
+                                }
+                            }
+
+                            Btn {
+                                text: "복사";
+                                clicked => {
+                                    root.copy-transcript();
+                                }
+                            }
+
+                            Btn {
+                                text: root.confirm-delete ? "정말 삭제" : "삭제";
+                                enabled: !root.viewing-live;
+                                ink: Theme.rec;
+                                clicked => {
+                                    if (root.confirm-delete) {
+                                        root.delete-record();
+                                    }
+                                    root.confirm-delete = !root.confirm-delete;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 1px;
+                    background: Theme.separator;
+                }
+
+                HorizontalLayout {
+                    vertical-stretch: 1;
+
+                    Rectangle {
+                        horizontal-stretch: 1;
+
+                        list := ListView {
+                            scrolled => {
+                                root.following = root.viewing-live && root.at-bottom;
+                            }
+
+                            for line in root.lines: HorizontalLayout {
+                                padding-left: 20px;
+                                padding-right: 20px;
+                                padding-top: 7px;
+                                padding-bottom: 7px;
+                                spacing: 12px;
+
+                                Text {
+                                    width: 52px;
+                                    text: line.time;
+                                    font-size: 12px;
+                                    color: Theme.secondary;
+                                    vertical-alignment: top;
+                                }
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: line.text;
+                                    wrap: word-wrap;
+                                    font-size: 15px;
+                                    color: Theme.label;
+                                }
+                            }
+                        }
+
+                        if root.lines.length == 0: Text {
+                            text: root.viewing-live ? "듣고 있습니다…" : "받아쓴 내용이 없습니다";
+                            font-size: 15px;
+                            color: Theme.secondary;
+                        }
+
+                        if root.viewing-live && !root.following: Btn {
+                            y: parent.height - self.height - 14px;
+                            width: self.min-width;
+                            text: "↓ 최신으로";
+                            clicked => {
+                                root.following = true;
+                            }
+                        }
+                    }
+
+                    if root.summary != "" || root.summarizing: Rectangle {
+                        width: 380px;
+                        background: Theme.sidebar;
+
+                        VerticalLayout {
+                            HorizontalLayout {
+                                padding-left: 16px;
+                                padding-right: 12px;
+                                padding-top: 10px;
+                                padding-bottom: 8px;
+
+                                Text {
+                                    horizontal-stretch: 1;
+                                    text: "AI 요약";
+                                    font-size: 14px;
+                                    font-weight: 600;
+                                    color: Theme.label;
+                                    vertical-alignment: center;
+                                }
+
+                                Btn {
+                                    text: "복사";
+                                    enabled: root.summary != "";
+                                    clicked => {
+                                        root.copy-summary();
+                                    }
+                                }
+                            }
+
+                            ScrollView {
+                                vertical-stretch: 1;
+                                content-width: self.visible-width;
+                                content-height: summary-text.preferred-height + 24px;
+
+                                summary-text := TextInput {
+                                    x: 16px;
+                                    y: 4px;
+                                    width: parent.visible-width - 32px;
+                                    text: root.summary == "" ? "Claude 가 요약하고 있습니다…" : root.summary;
+                                    read-only: true;
+                                    single-line: false;
+                                    wrap: word-wrap;
+                                    font-size: 14px;
+                                    color: root.summary == "" ? Theme.secondary : Theme.label;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 오류·안내. 누르면 닫힌다.
+            if root.status != "": Rectangle {
+                x: 16px;
+                y: parent.height - self.height - 14px;
+                width: parent.width - 32px;
+                height: status-text.preferred-height + 20px;
+                border-radius: 8px;
+                background: Theme.label;
+
+                status-text := Text {
+                    x: 12px;
+                    width: parent.width - 24px;
+                    text: root.status;
+                    wrap: word-wrap;
+                    color: Theme.bg;
+                }
+
+                TouchArea {
+                    clicked => {
+                        root.dismiss-status();
+                    }
+                }
+            }
+        }
+    }
+
+    if root.settings-open: Rectangle {
+        background: #00000066;
+
+        // 뒤쪽 클릭을 막는다.
+        TouchArea { }
+
+        Rectangle {
+            width: 480px;
+            height: card.preferred-height;
+            border-radius: 12px;
+            background: Theme.sidebar;
+
+            card := VerticalLayout {
+                padding: 22px;
+                spacing: 10px;
+
+                Text {
+                    text: "설정";
+                    font-size: 17px;
+                    font-weight: 600;
+                    color: Theme.label;
+                }
+
+                Text {
+                    text: "Soniox API 키 (실시간 받아쓰기)";
+                    color: Theme.secondary;
+                }
+
+                key := Field {
+                    text: root.api-key;
+                    placeholder: "console.soniox.com 에서 발급한 키";
+                    input-type: InputType.password;
+                }
+
+                Rectangle {
+                    height: 6px;
+                }
+
+                Text {
+                    text: "Claude 구독 계정 (AI 요약)";
+                    color: Theme.secondary;
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+
+                    Text {
+                        horizontal-stretch: 1;
+                        text: root.claude-status;
+                        wrap: word-wrap;
+                        vertical-alignment: center;
+                        color: root.claude-ok ? Theme.label : Theme.rec;
+                    }
+
+                    if !root.claude-ok: Btn {
+                        text: "Claude 로그인";
+                        clicked => {
+                            root.claude-login();
+                        }
+                    }
+
+                    Btn {
+                        text: "다시 확인";
+                        clicked => {
+                            root.claude-check();
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 6px;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+
+                    Btn {
+                        text: "닫기";
+                        clicked => {
+                            root.settings-open = false;
+                        }
+                    }
+
+                    Btn {
+                        text: "저장";
+                        fill: Theme.accent;
+                        ink: white;
+                        clicked => {
+                            root.save-settings(key.text);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
