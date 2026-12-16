@@ -1,5 +1,5 @@
 //! 기록 저장소. 기록 하나가 폴더 하나다:
-//! `~/Library/Application Support/Recosori/records/<id>/{meta.json, transcript.txt, summary.txt}`
+//! `~/Library/Application Support/Recosori/records/<id>/{meta.json, transcript.txt, summary.txt, audio.wav}`
 
 use std::collections::HashMap;
 use std::fs;
@@ -92,6 +92,11 @@ pub fn create(id: &str, meta: &Meta) -> std::io::Result<fs::File> {
     fs::create_dir_all(dir(id))?;
     save_meta(id, meta)?;
     fs::File::create(dir(id).join("transcript.txt"))
+}
+
+/// 녹음 원본. 가져온 기록에는 없다.
+pub fn audio_path(id: &str) -> PathBuf {
+    dir(id).join("audio.wav")
 }
 
 pub fn save_meta(id: &str, meta: &Meta) -> std::io::Result<()> {

@@ -347,23 +347,26 @@ impl App {
 
     fn start_recording(&mut self) {
         let Some(key) = self.require_api_key() else { return };
-        let (tx, rx) = tokio::sync::mpsc::channel(audio::BUFFER_CHUNKS);
-        let mic = match audio::Mic::start(tx) {
-            Ok(mic) => mic,
-            Err(e) => {
-                log::error("mic_open_failed", json!({ "error": e }));
-                return self.ui.set_status(e.into());
-            }
-        };
         let now = Local::now();
         let id = now.format("%Y%m%d-%H%M%S").to_string();
         let meta = Meta { title: now.format("%m월 %d일 %H:%M 녹음").to_string(), created: now.timestamp(), ..Meta::default() };
         let file = match store::create(&id, &meta) {
             Ok(file) => file,
             Err(e) => {
-                mic.stop();
                 log::error("record_create_failed", json!({ "record": id, "error": e.to_string() }));
                 return self.ui.set_status(format!("기록을 저장할 수 없습니다: {e}").into());
+            }
+        };
+        let (tx, rx) = tokio::sync::mpsc::channel(audio::BUFFER_CHUNKS);
+        let mic = match audio::Mic::start(tx, &store::audio_path(&id)) {
+            Ok(mic) => mic,
+            Err(e) => {
+                log::error("mic_open_failed", json!({ "error": e }));
+                // 아무것도 녹음하지 않았으니 만든 기록 폴더는 지운다.
+                if let Err(e) = store::delete(&id) {
+                    log::warn("record_cleanup_failed", json!({ "record": id, "error": e.to_string() }));
+                }
+                return self.ui.set_status(e.into());
             }
         };
 
