@@ -2,6 +2,7 @@ mod audio;
 mod doc;
 mod import;
 mod log;
+mod player;
 mod store;
 mod stt;
 mod summary;
@@ -116,7 +117,8 @@ impl Live {
         let known = self.doc.speakers.len();
         let speaker = self.doc.speaker_index(speaker);
         self.dirty |= self.doc.speakers.len() != known;
-        self.model.set_row_data(self.model.row_count() - 1, Line { time: clock(ms / 1000).into(), text: text.into(), speaker });
+        let row = Line { time: clock(ms / 1000).into(), start_ms: ms as i32, text: text.into(), speaker };
+        self.model.set_row_data(self.model.row_count() - 1, row);
     }
 
     fn end_paragraph(&mut self) {
@@ -160,6 +162,10 @@ struct App {
     timer: Timer,
     /// 설정 창의 마이크 목록. 0 번은 시스템 기본(빈 이름)이다.
     mics: Vec<String>,
+    /// 고른 기록의 녹음 원본. 원본이 없거나 녹음 중인 기록이면 None.
+    player: Option<player::Player>,
+    /// 재생하는 동안 위치 표시를 고친다.
+    play_timer: Timer,
 }
 
 thread_local! {
@@ -217,6 +223,7 @@ impl App {
 
     fn select(&mut self, id: &str) {
         let Some(meta) = self.records.iter().find(|(i, _)| i == id).map(|(_, m)| m.clone()) else {
+            self.open_player(id, true);
             self.selected.clear();
             self.ui.set_selected_id(SharedString::new());
             return;
@@ -231,7 +238,12 @@ impl App {
                     .map(|i| {
                         let speaker = doc.lines[i].speaker.clone();
                         let line = &doc.lines[i];
-                        Line { time: clock(line.start_ms / 1000).into(), text: line.text.as_str().into(), speaker: doc.speaker_index(speaker.as_deref()) }
+                        Line {
+                            time: clock(line.start_ms / 1000).into(),
+                            start_ms: line.start_ms as i32,
+                            text: line.text.as_str().into(),
+                            speaker: doc.speaker_index(speaker.as_deref()),
+                        }
                     })
                     .collect();
                 self.view = doc;
@@ -239,6 +251,7 @@ impl App {
             }
         };
         let is_live = live.is_some();
+        self.open_player(id, is_live);
         self.ui.set_selected_id(id.into());
         self.ui.set_record_title(meta.title.as_str().into());
         self.show_meta(&meta);
@@ -254,6 +267,65 @@ impl App {
         } else {
             self.ui.invoke_to_top();
         }
+    }
+
+    /// 고른 기록의 원본을 연다. 하던 재생은 멈춘다. 녹음 중인 기록은 파일을 쓰는 중이라 열지 않는다.
+    fn open_player(&mut self, id: &str, live: bool) {
+        self.player = None;
+        self.play_timer.stop();
+        let path = store::audio_path(id);
+        if !live && path.is_file() {
+            match player::Player::open(&path) {
+                Ok(player) => self.player = Some(player),
+                Err(e) => log::warn("audio_open_failed", json!({ "record": id, "error": e })),
+            }
+        }
+        self.ui.set_has_audio(self.player.is_some());
+        let len = self.player.as_ref().map_or(0, |p| p.duration_ms());
+        self.ui.set_play_len(len as f32 / 1000.0);
+        self.ui.set_play_len_text(clock(len / 1000).into());
+        self.show_play_pos();
+    }
+
+    /// 재생 위치와 재생 여부를 화면에 옮긴다. 끝까지 재생해 멈췄으면 타이머도 멈춘다.
+    fn show_play_pos(&mut self) {
+        let (pos, playing) = self.player.as_ref().map_or((0, false), |p| (p.pos_ms(), p.is_playing()));
+        self.ui.set_play_pos(pos as f32 / 1000.0);
+        self.ui.set_play_pos_text(clock(pos / 1000).into());
+        self.ui.set_playing(playing);
+        if !playing {
+            self.play_timer.stop();
+        }
+    }
+
+    fn set_playing(&mut self, playing: bool) {
+        let Some(player) = self.player.as_mut() else { return };
+        if let Err(e) = player.set_playing(playing) {
+            log::error("playback_failed", json!({ "record": self.selected, "error": e }));
+            self.ui.set_status(e.into());
+        }
+        if player.is_playing() {
+            self.play_timer.start(TimerMode::Repeated, Duration::from_millis(200), || app(|a| a.show_play_pos()));
+        }
+        self.show_play_pos();
+    }
+
+    fn toggle_play(&mut self) {
+        let playing = self.player.as_ref().is_some_and(|p| p.is_playing());
+        self.set_playing(!playing);
+    }
+
+    fn seek(&mut self, ms: u64) {
+        if let Some(player) = &self.player {
+            player.seek_ms(ms);
+        }
+        self.show_play_pos();
+    }
+
+    /// 문단 시각을 눌렀을 때: 그 자리부터 재생한다.
+    fn play_from(&mut self, ms: u64) {
+        self.seek(ms);
+        self.set_playing(true);
     }
 
     /// 고른 기록의 화자별 발언 비중과 타임라인을 다시 그린다.
@@ -505,6 +577,8 @@ impl App {
                 self.ui.set_viewing_live(false);
                 self.view = live.doc;
                 self.show_speakers();
+                // 마이크를 껐으니 원본 파일도 다 썼다. 이제 재생할 수 있다.
+                self.open_player(&live.id, false);
             }
         }
         self.ui.set_recording(false);
@@ -580,7 +654,10 @@ impl App {
         if id.is_empty() || self.is_live(&id) || self.importing.contains(&id) {
             return;
         }
+        // 재생 중이던 원본 파일을 놓고 지운다.
+        self.open_player(&id, true);
         if let Err(e) = store::delete(&id) {
+            self.open_player(&id, false);
             return self.ui.set_status(format!("삭제하지 못했습니다: {e}").into());
         }
         self.records.retain(|(i, _)| *i != id);
@@ -721,6 +798,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_delete_record(|| app(|a| a.delete_selected()));
     ui.on_summarize(|| app(|a| a.summarize()));
     ui.on_copy_transcript(|| app(|a| a.copy_transcript()));
+    ui.on_toggle_play(|| app(|a| a.toggle_play()));
+    ui.on_seek(|secs| app(|a| a.seek((secs.max(0.0) * 1000.0) as u64)));
+    ui.on_play_from(|ms| app(|a| a.play_from(ms.max(0) as u64)));
     ui.on_copy_summary(|| app(|a| a.copy(a.ui.get_summary().into())));
     ui.on_open_settings(|| app(|a| a.open_settings()));
     ui.on_save_settings(|key, mic| app(|a| a.save_settings(&key, mic)));
@@ -758,6 +838,8 @@ fn main() -> Result<(), slint::PlatformError> {
         summarizing: None,
         timer: Timer::default(),
         mics: Vec::new(),
+        player: None,
+        play_timer: Timer::default(),
     }));
     app(|a| a.show_records());
 
@@ -824,7 +906,7 @@ mod ui_tests {
         ui.set_selected_id("a".into());
         let speaker = Speaker { key: "1".into(), name: "화자 1".into(), ..Default::default() };
         ui.set_speakers(ModelRc::new(VecModel::from(vec![speaker])));
-        ui.set_lines(ModelRc::new(VecModel::from(vec![Line { time: "00:00".into(), text: "안녕하세요".into(), speaker: 0 }])));
+        ui.set_lines(ModelRc::new(VecModel::from(vec![Line { time: "00:00".into(), start_ms: 0, text: "안녕하세요".into(), speaker: 0 }])));
         ui.show().unwrap();
 
         // 이름 칸에 글자가 들어가면 rename-speaker 가 불린다. 포커스가 있는지를 이것으로 안다.
@@ -967,6 +1049,89 @@ mod ui_tests {
         }
         send_key(&ui, " ");
         assert_eq!(started.get(), 1, "Tab 이 창 밖으로 나가면 안 된다");
+    }
+
+    /// 원본이 있는 지난 기록에만 재생 막대가 보이고, 문단 시각을 누르면 그 자리부터 재생해야 한다.
+    #[test]
+    fn player_shows_only_with_audio_and_time_click_plays() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        ui.set_selected_id("a".into());
+        ui.set_record_title("기록".into());
+        let line = |time: &str, ms, text: &str| Line { time: time.into(), start_ms: ms, text: text.into(), speaker: -1 };
+        ui.set_lines(ModelRc::new(VecModel::from(vec![line("00:00", 0, "첫 문단"), line("01:05", 65_000, "둘째 문단")])));
+        ui.show().unwrap();
+        let (played, toggled) = (Rc::new(Cell::new(-1)), Rc::new(Cell::new(0)));
+        ui.on_play_from({
+            let played = played.clone();
+            move |ms| played.set(ms)
+        });
+        ui.on_toggle_play({
+            let toggled = toggled.clone();
+            move || toggled.set(toggled.get() + 1)
+        });
+        let count = |label: &str| ElementHandle::find_by_accessible_label(&ui, label).count();
+        let click_time = |ui: &AppWindow| {
+            let e = ElementHandle::find_by_accessible_label(ui, "01:05").next().expect("문단 시각");
+            let (p, size) = (e.absolute_position(), e.size());
+            send_mouse_click(ui, p.x + size.width / 2.0, p.y + size.height / 2.0);
+        };
+
+        assert_eq!(count("원본 재생"), 0, "원본이 없으면 재생 막대가 없어야 한다");
+        click_time(&ui);
+        assert_eq!(played.get(), -1, "원본이 없으면 시각을 눌러도 재생하지 않는다");
+
+        ui.set_has_audio(true);
+        ui.set_play_len(120.0);
+        assert_eq!(count("원본 재생") + count("재생 위치"), 2, "원본이 있으면 재생 버튼과 위치 막대가 보여야 한다");
+        click_time(&ui);
+        assert_eq!(played.get(), 65_000, "문단 시각을 누르면 그 자리부터 재생한다");
+
+        // 타임라인 가운데를 누르면 길이의 절반으로 옮긴다. ← 는 5초 앞으로.
+        let sought = Rc::new(Cell::new(-1.0f32));
+        ui.on_seek({
+            let sought = sought.clone();
+            move |secs| sought.set(secs)
+        });
+        let bar = ElementHandle::find_by_accessible_label(&ui, "재생 위치").next().unwrap();
+        let (p, size) = (bar.absolute_position(), bar.size());
+        send_mouse_click(&ui, p.x + size.width / 2.0, p.y + size.height / 2.0);
+        assert!((sought.get() - 60.0).abs() < 1.0, "가운데를 누르면 60초 근처: {}", sought.get());
+        ui.set_play_pos(60.0);
+        send_key(&ui, Key::LeftArrow);
+        assert_eq!(sought.get(), 55.0, "← 는 5초 앞으로");
+
+        let play = ElementHandle::find_by_accessible_label(&ui, "원본 재생").next().unwrap();
+        play.invoke_accessible_default_action();
+        assert_eq!(toggled.get(), 1);
+        ui.set_playing(true);
+        assert_eq!(count("일시정지"), 1, "재생 중에는 일시정지 버튼이 된다");
+
+        ui.set_viewing_live(true);
+        assert_eq!(count("재생 위치"), 0, "녹음 중인 기록에는 재생 막대가 없다");
+
+        // 화자 이름 칸은 한글 네 글자쯤의 너비다.
+        ui.set_viewing_live(false);
+        let speaker = Speaker { key: "1".into(), name: "화자 1".into(), share: "50%".into(), time: "01:00".into(), parts: ModelRc::default() };
+        ui.set_speakers(ModelRc::new(VecModel::from(vec![speaker])));
+        let name = ElementHandle::find_by_accessible_label(&ui, "화자 이름").next().expect("화자 이름 칸");
+        assert!(name.size().width <= 60.0, "이름 칸이 좁아져야 한다: {}", name.size().width);
+        let bar = ElementHandle::find_by_accessible_label(&ui, "재생 위치").next().unwrap();
+        assert!(bar.absolute_position().x > name.absolute_position().x + name.size().width, "재생 위치 영역이 이름 칸을 덮으면 안 된다");
+        // 발언 비중은 타임라인 오른쪽, 재생 버튼은 오른쪽 칸에 있다.
+        let right_of_bar = bar.absolute_position().x + bar.size().width;
+        let stat = ElementHandle::find_by_accessible_label(&ui, "50% · 01:00").next().expect("발언 비중");
+        let gap = stat.absolute_position().x - right_of_bar;
+        assert!((0.0..=12.0).contains(&gap), "발언 비중은 타임라인 바로 오른쪽에 있어야 한다: {gap}");
+        assert!(stat.size().width <= 90.0, "비중 칸은 글자 폭만큼만: {}", stat.size().width);
+        // 재생 버튼과 시각은 맨 윗줄 오른쪽 끝에 붙는다. 앞에서 재생 중으로 바꿔 두어 버튼 이름이 "일시정지" 다.
+        let play = ElementHandle::find_by_accessible_label(&ui, "일시정지").next().unwrap();
+        let time = ElementHandle::find_by_accessible_label(&ui, "00:00 / 00:00").next().expect("재생 시각");
+        let right_end = stat.absolute_position().x + stat.size().width;
+        assert!((time.absolute_position().x + time.size().width - right_end).abs() < 1.0, "재생 시각은 오른쪽 끝에 붙는다");
+        assert!(play.absolute_position().x < time.absolute_position().x, "재생 버튼은 시각 앞에 있다");
     }
 
     /// 설정 창에서 고른 마이크 번호가 저장으로 넘어가야 한다.

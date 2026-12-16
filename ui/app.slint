@@ -13,6 +13,8 @@ export struct RecordItem {
 // 받아쓴 문단 하나.
 export struct Line {
     time: string,
+    // 문단이 시작하는 시각(ms). 원본을 그 자리부터 재생할 때 쓴다.
+    start-ms: int,
     text: string,
     // 화자 목록에서의 번호. 화자를 모르면 -1.
     speaker: int,
@@ -583,6 +585,30 @@ export component AppWindow inherits Window {
     callback delete-record();
     callback summarize();
     callback copy-transcript();
+    // 녹음 원본 재생. 원본이 있는 지난 기록에서만 보인다. 위치와 길이는 초.
+    in property <bool> has-audio;
+    in property <bool> playing;
+    in-out property <float> play-pos;
+    in property <float> play-len;
+    in property <string> play-pos-text: "00:00";
+    in property <string> play-len-text: "00:00";
+    callback toggle-play();
+    // 원본을 재생할 수 있다 (녹음 중인 기록은 아니다).
+    out property <bool> can-play: root.has-audio && !root.viewing-live;
+    // 화자 패널(타임라인)을 보인다.
+    out property <bool> show-timeline: root.speakers.length > 0 || root.can-play;
+    // 화자 이름 칸은 한글 네 글자쯤 보이는 너비.
+    property <length> speaker-name-width: 68px;
+    // 타임라인 오른쪽 칸: 발언 비중·시간이 들어가는 너비.
+    property <length> speaker-stat-width: 84px;
+    // 타임라인 왼쪽의 점·이름 칸, 오른쪽의 비중 칸 너비 (사이 간격 포함).
+    property <length> timeline-prefix: 10px + 10px + root.speaker-name-width + 10px;
+    property <length> timeline-suffix: 10px + root.speaker-stat-width;
+    function seek-to-ratio(ratio: float) {
+        root.seek(clamp(ratio, 0, 1) * root.play-len);
+    }
+    callback seek(secs: float);
+    callback play-from(ms: int);
     callback copy-summary();
     callback open-settings();
     // 설정 창의 마이크 목록과 고른 번호. 0 번은 시스템 기본.
@@ -1096,16 +1122,59 @@ export component AppWindow inherits Window {
                     background: Theme.separator;
                 }
 
-                // 화자별 발언 비중과 발언 시점
-                if root.speakers.length > 0: VerticalLayout {
-                    padding-left: 20px;
-                    padding-right: 20px;
-                    padding-top: 10px;
-                    padding-bottom: 6px;
-                    spacing: 4px;
+                // 화자별 발언 비중과 발언 시점. 원본이 있으면 같은 시간 축이 재생 막대도 된다:
+                // 위 줄 왼쪽에 재생 버튼과 시각, 타임라인 위에 재생 위치 선이 있고, 타임라인을 누르거나 끌면 옮긴다.
+                if root.show-timeline: Rectangle {
+                    height: panel.preferred-height;
+
+                    panel := VerticalLayout {
+                        padding-left: 20px;
+                        padding-right: 20px;
+                        padding-top: 6px;
+                        padding-bottom: 8px;
+                        spacing: 2px;
+
+                        // 시간 눈금은 아래 타임라인과 같은 가로 범위에 둔다. 재생 버튼과 재생 시각은 오른쪽 끝에 붙어
+                        // 비중 칸보다 넓으므로 타임라인 끝 위로 조금 들어온다. 그 자리에 걸리는 눈금은 감춘다.
+                        Rectangle {
+                            // 아래 타임라인 막대의 너비.
+                            property <length> timeline-width: self.width - root.timeline-prefix - root.timeline-suffix;
+                            height: 30px;
+
+                            for tick[j] in root.ticks: Text {
+                                property <length> left: j == 0 ? 0px : j == root.ticks.length - 1 ? parent.timeline-width - self.width : parent.timeline-width * j / (root.ticks.length - 1) - self.width / 2;
+                                x: root.timeline-prefix + self.left;
+                                y: parent.height - self.height;
+                                visible: !root.can-play || self.x + self.width <= controls.x - 8px;
+                                text: tick;
+                                font-size: 10px;
+                                color: Theme.secondary;
+                            }
+
+                            controls := HorizontalLayout {
+                                x: parent.width - self.width;
+                                width: self.preferred-width;
+                                spacing: 6px;
+
+                                if root.can-play: IconBtn {
+                                    icon: root.playing ? @image-url("icons/pause.svg") : @image-url("icons/play.svg");
+                                    label: root.playing ? "일시정지" : "원본 재생";
+                                    clicked => {
+                                        root.toggle-play();
+                                    }
+                                }
+
+                                if root.can-play: Text {
+                                    text: root.play-pos-text + " / " + root.play-len-text;
+                                    font-size: 12px;
+                                    color: Theme.secondary;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
 
                     for sp[i] in root.speakers: HorizontalLayout {
-                        height: 26px;
+                        height: 22px;
                         spacing: 10px;
 
                         VerticalLayout {
@@ -1121,7 +1190,7 @@ export component AppWindow inherits Window {
 
                         // 누르면 이름을 고칠 수 있다.
                         Rectangle {
-                            width: 132px;
+                            width: root.speaker-name-width;
                             border-radius: 5px;
                             border-width: 1px;
                             border-color: name-input.has-focus ? Theme.accent : Theme.separator;
@@ -1154,14 +1223,6 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Text {
-                            width: 92px;
-                            text: sp.share + " · " + sp.time;
-                            font-size: 12px;
-                            color: Theme.secondary;
-                            vertical-alignment: center;
-                        }
-
                         VerticalLayout {
                             horizontal-stretch: 1;
                             alignment: center;
@@ -1179,30 +1240,95 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+
+                        Text {
+                            width: root.speaker-stat-width;
+                            text: sp.share + " · " + sp.time;
+                            font-size: 12px;
+                            color: Theme.secondary;
+                            horizontal-alignment: right;
+                            vertical-alignment: center;
+                        }
                     }
 
-                    HorizontalLayout {
-                        height: 14px;
-                        spacing: 10px;
+                        // 화자 구분이 없는 기록도 원본이 있으면 재생 막대 자리를 남긴다.
+                        if root.speakers.length == 0: Rectangle {
+                            height: 22px;
+
+                            Rectangle {
+                                x: root.timeline-prefix;
+                                width: parent.width - root.timeline-prefix - root.timeline-suffix;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: Theme.control;
+                            }
+                        }
+                    }
+
+                    // 타임라인 위의 재생 위치 선과, 누르거나 끌어 옮기는 곳. 이름 칸은 덮지 않는다.
+                    if root.can-play: seek-area := Rectangle {
+                        x: 20px + root.timeline-prefix;
+                        y: 6px + 30px;
+                        width: parent.width - 40px - root.timeline-prefix - root.timeline-suffix;
+                        height: parent.height - 6px - 30px - 8px;
 
                         Rectangle {
-                            width: 10px + 10px + 132px + 10px + 92px;
+                            x: clamp(root.play-pos / max(root.play-len, 0.001), 0, 1) * (parent.width - 2px);
+                            y: -4px;
+                            width: 2px;
+                            height: parent.height + 4px;
+                            background: Theme.label;
                         }
 
-                        Rectangle {
-                            horizontal-stretch: 1;
-
-                            for tick[j] in root.ticks: Text {
-                                x: j == 0 ? 0px : j == root.ticks.length - 1 ? parent.width - self.width : parent.width * j / (root.ticks.length - 1) - self.width / 2;
-                                text: tick;
-                                font-size: 10px;
-                                color: Theme.secondary;
+                        // 키보드: ← → 로 5초씩 옮긴다.
+                        seek-focus := FocusScope {
+                            enabled: !Ui.modal;
+                            accessible-role: slider;
+                            accessible-label: "재생 위치";
+                            accessible-value: root.play-pos-text;
+                            key-pressed(event) => {
+                                if event.text == Key.LeftArrow {
+                                    root.seek(max(0, root.play-pos - 5));
+                                    return accept;
+                                }
+                                if event.text == Key.RightArrow {
+                                    root.seek(min(root.play-len, root.play-pos + 5));
+                                    return accept;
+                                }
+                                return reject;
                             }
+                        }
+
+                        // 포커스 영역보다 위에 둔다. 아래에 두면 누른 것을 포커스 영역이 먼저 가져간다.
+                        seek-ta := TouchArea {
+                            enabled: !Ui.modal;
+                            mouse-cursor: pointer;
+                            pointer-event(event) => {
+                                if event.kind == PointerEventKind.down && event.button == PointerEventButton.left {
+                                    seek-focus.focus();
+                                    root.seek-to-ratio(self.mouse-x / self.width);
+                                }
+                            }
+                            moved => {
+                                if self.pressed {
+                                    root.seek-to-ratio(self.mouse-x / self.width);
+                                }
+                            }
+                        }
+
+                        if seek-focus.has-focus: Rectangle {
+                            x: -3px;
+                            y: -3px;
+                            width: parent.width + 6px;
+                            height: parent.height + 6px;
+                            border-radius: 5px;
+                            border-width: 2px;
+                            border-color: Theme.accent;
                         }
                     }
                 }
 
-                if root.speakers.length > 0: Rectangle {
+                if root.show-timeline: Rectangle {
                     height: 1px;
                     background: Theme.separator;
                 }
@@ -1225,12 +1351,28 @@ export component AppWindow inherits Window {
                                 padding-bottom: 7px;
                                 spacing: 12px;
 
-                                Text {
+                                // 원본이 있으면 시각을 눌러 그 자리부터 재생한다.
+                                Rectangle {
                                     width: 52px;
-                                    text: line.time;
-                                    font-size: 12px;
-                                    color: Theme.secondary;
-                                    vertical-alignment: top;
+
+                                    time := Text {
+                                        y: 0;
+                                        width: parent.width;
+                                        text: line.time;
+                                        font-size: 12px;
+                                        color: time-ta.has-hover ? Theme.accent : Theme.secondary;
+                                        vertical-alignment: top;
+                                    }
+
+                                    time-ta := TouchArea {
+                                        y: 0;
+                                        height: time.height;
+                                        enabled: root.has-audio && !root.viewing-live && !Ui.modal;
+                                        mouse-cursor: self.enabled ? pointer : default;
+                                        clicked => {
+                                            root.play-from(line.start-ms);
+                                        }
+                                    }
                                 }
 
                                 VerticalLayout {
