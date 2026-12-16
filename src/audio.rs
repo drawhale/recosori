@@ -69,6 +69,8 @@ impl Gate {
 
 pub struct Mic {
     pub sample_rate: u32,
+    /// 고른 마이크를 찾지 못해 기본 마이크로 녹음한다.
+    pub fell_back: bool,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
     failed: Arc<AtomicBool>,
@@ -77,8 +79,8 @@ pub struct Mic {
 
 impl Mic {
     /// 마이크를 열고 캡처를 시작한다. 캡처가 끝나면 `tx` 가 drop 되어 STT 스트림 끝을 알린다.
-    /// 일시정지 구간을 뺀 소리는 `wav_path` 에 저장한다.
-    pub fn start(tx: mpsc::Sender<Frame>, wav_path: &Path) -> Result<Self, String> {
+    /// 일시정지 구간을 뺀 소리는 `wav_path` 에 저장한다. `mic` 이 비어 있으면 시스템 기본 마이크를 쓴다.
+    pub fn start(tx: mpsc::Sender<Frame>, wav_path: &Path, mic: &str) -> Result<Self, String> {
         let file = File::create(wav_path).map_err(|e| format!("녹음 파일을 만들 수 없습니다: {e}"))?;
         let (wav_tx, wav_rx) = std_mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -90,6 +92,7 @@ impl Mic {
         // cpal::Stream 은 스레드를 옮길 수 없어서, 만든 스레드가 끝까지 들고 있는다.
         std::thread::spawn({
             let (stop, failed, level) = (stop.clone(), failed.clone(), level.clone());
+            let mic = mic.to_string();
             let mut gate = Gate { tx, wav: wav_tx, paused: paused.clone(), was_paused: false, dropped: 0, silence: 0 };
             move || {
                 // 개발용: 마이크 대신 16kHz 모노 s16 wav 를 실시간 속도로 흘리고, 끝나면 무음을 보낸다.
@@ -99,7 +102,7 @@ impl Mic {
                     let start = wav.windows(4).position(|w| w == b"data").map_or(wav.len(), |p| p + 8);
                     let mut chunks = wav[start..].chunks(3200);
                     gate.silence = 6400;
-                    let _ = ready_tx.send(Ok(16_000));
+                    let _ = ready_tx.send(Ok((16_000, false)));
                     while !stop.load(Ordering::Relaxed) {
                         let chunk = chunks.next().map_or_else(|| vec![0u8; 3200], <[u8]>::to_vec);
                         let peak = chunk.chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap_or(0);
@@ -109,9 +112,9 @@ impl Mic {
                     }
                     return;
                 }
-                let stream = match open(gate, level, failed) {
-                    Ok((stream, rate)) => {
-                        let _ = ready_tx.send(Ok(rate));
+                let stream = match open(&mic, gate, level, failed) {
+                    Ok((stream, rate, fell_back)) => {
+                        let _ = ready_tx.send(Ok((rate, fell_back)));
                         stream
                     }
                     Err(e) => {
@@ -126,9 +129,9 @@ impl Mic {
             }
         });
 
-        let sample_rate = ready_rx.recv().map_err(|_| "마이크를 시작하지 못했습니다".to_string())??;
+        let (sample_rate, fell_back) = ready_rx.recv().map_err(|_| "마이크를 시작하지 못했습니다".to_string())??;
         std::thread::spawn(move || write_wav(file, sample_rate, wav_rx));
-        Ok(Self { sample_rate, stop, paused, failed, level })
+        Ok(Self { sample_rate, fell_back, stop, paused, failed, level })
     }
 
     /// 일시정지하면 마이크는 열어 둔 채 소리만 버린다.
@@ -190,12 +193,39 @@ fn wav_header(sample_rate: u32, data_len: u32) -> Vec<u8> {
     h
 }
 
+/// 연결된 입력 장치의 이름들.
+pub fn input_names() -> Vec<String> {
+    let devices = match cpal::default_host().input_devices() {
+        Ok(devices) => devices,
+        Err(e) => {
+            log::warn("mic_list_failed", json!({ "error": e.to_string() }));
+            return Vec::new();
+        }
+    };
+    devices.filter_map(|d| d.description().ok().map(|d| d.name().to_string())).collect()
+}
+
+/// `mic` 이름의 장치를 연다. 없으면 기본 마이크를 연다. (스트림, 샘플레이트, 기본으로 대신 열었는지)
 fn open(
+    mic: &str,
     gate: Gate,
     level: Arc<AtomicU32>,
     failed: Arc<AtomicBool>,
-) -> Result<(cpal::Stream, u32), String> {
-    let device = cpal::default_host().default_input_device().ok_or("사용할 수 있는 마이크가 없습니다")?;
+) -> Result<(cpal::Stream, u32, bool), String> {
+    let host = cpal::default_host();
+    let chosen = if mic.is_empty() {
+        None
+    } else {
+        host.input_devices().ok().and_then(|mut ds| ds.find(|d| d.description().is_ok_and(|d| d.name() == mic)))
+    };
+    let fell_back = !mic.is_empty() && chosen.is_none();
+    if fell_back {
+        log::warn("mic_not_found", json!({ "mic": mic }));
+    }
+    let device = match chosen {
+        Some(device) => device,
+        None => host.default_input_device().ok_or("사용할 수 있는 마이크가 없습니다")?,
+    };
     let config = device.default_input_config().map_err(|e| format!("마이크 설정을 읽을 수 없습니다: {e}"))?;
     let stream = match config.sample_format() {
         SampleFormat::F32 => build::<f32>(&device, &config, gate, level, failed),
@@ -204,7 +234,7 @@ fn open(
         other => Err(format!("지원하지 않는 마이크 샘플 형식입니다: {other}")),
     }?;
     stream.play().map_err(|e| format!("마이크를 시작할 수 없습니다: {e}"))?;
-    Ok((stream, config.sample_rate()))
+    Ok((stream, config.sample_rate(), fell_back))
 }
 
 fn build<T>(

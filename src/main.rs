@@ -158,6 +158,8 @@ struct App {
     /// 요약 중인 기록.
     summarizing: Option<String>,
     timer: Timer,
+    /// 설정 창의 마이크 목록. 0 번은 시스템 기본(빈 이름)이다.
+    mics: Vec<String>,
 }
 
 thread_local! {
@@ -358,7 +360,7 @@ impl App {
             }
         };
         let (tx, rx) = tokio::sync::mpsc::channel(audio::BUFFER_CHUNKS);
-        let mic = match audio::Mic::start(tx, &store::audio_path(&id)) {
+        let mic = match audio::Mic::start(tx, &store::audio_path(&id), &self.config.mic) {
             Ok(mic) => mic,
             Err(e) => {
                 log::error("mic_open_failed", json!({ "error": e }));
@@ -371,6 +373,7 @@ impl App {
         };
 
         log::trail("record_start", json!({ "record": id, "sample_rate": mic.sample_rate }));
+        let fell_back = mic.fell_back;
         let stt_id = id.clone();
         self.rt.spawn(stt::run(key, mic.sample_rate, rx, move |event| {
             let id = stt_id.clone();
@@ -402,6 +405,10 @@ impl App {
         self.ui.set_paused(false);
         self.levels.set_vec(vec![0.0; LEVEL_BARS]);
         self.timer.start(TimerMode::Repeated, Duration::from_millis(100), || app(|a| a.tick()));
+        if fell_back {
+            let message = format!("설정한 마이크({})를 찾지 못해 기본 마이크로 녹음합니다.", self.config.mic);
+            self.ui.set_status(message.into());
+        }
     }
 
     /// 마이크를 끈다. 남은 소리의 받아쓰기가 끝나면 `finish` 가 불린다.
@@ -632,6 +639,20 @@ impl App {
 
     fn open_settings(&mut self) {
         self.ui.set_api_key(self.config.soniox_api_key.as_str().into());
+        // 설정한 마이크가 지금 연결되어 있지 않아도 목록에 남겨, 저장할 때 지워지지 않게 한다.
+        let mut mics = vec![String::new()];
+        mics.extend(audio::input_names());
+        if !mics.contains(&self.config.mic) {
+            mics.push(self.config.mic.clone());
+        }
+        let current = mics.iter().position(|m| *m == self.config.mic).unwrap_or(0);
+        let labels: Vec<SharedString> = mics
+            .iter()
+            .map(|m| if m.is_empty() { "시스템 기본".into() } else { m.as_str().into() })
+            .collect();
+        self.ui.set_mics(ModelRc::new(VecModel::from(labels)));
+        self.ui.set_mic_index(current as i32);
+        self.mics = mics;
         self.ui.set_settings_open(true);
         self.check_claude();
     }
@@ -648,8 +669,11 @@ impl App {
         });
     }
 
-    fn save_settings(&mut self, key: &str) {
+    fn save_settings(&mut self, key: &str, mic: i32) {
         self.config.soniox_api_key = key.trim().to_string();
+        if let Some(name) = usize::try_from(mic).ok().and_then(|i| self.mics.get(i)) {
+            self.config.mic = name.clone();
+        }
         match store::save_config(&self.config) {
             Ok(()) => {
                 self.ui.set_settings_open(false);
@@ -699,7 +723,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_copy_transcript(|| app(|a| a.copy_transcript()));
     ui.on_copy_summary(|| app(|a| a.copy(a.ui.get_summary().into())));
     ui.on_open_settings(|| app(|a| a.open_settings()));
-    ui.on_save_settings(|key| app(|a| a.save_settings(&key)));
+    ui.on_save_settings(|key, mic| app(|a| a.save_settings(&key, mic)));
     ui.on_claude_check(|| app(|a| a.check_claude()));
     ui.on_claude_login(|| {
         app(|a| {
@@ -733,6 +757,7 @@ fn main() -> Result<(), slint::PlatformError> {
         importing: HashSet::new(),
         summarizing: None,
         timer: Timer::default(),
+        mics: Vec::new(),
     }));
     app(|a| a.show_records());
 
@@ -942,6 +967,34 @@ mod ui_tests {
         }
         send_key(&ui, " ");
         assert_eq!(started.get(), 1, "Tab 이 창 밖으로 나가면 안 된다");
+    }
+
+    /// 설정 창에서 고른 마이크 번호가 저장으로 넘어가야 한다.
+    #[test]
+    fn settings_saves_chosen_mic() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        ui.set_mics(ModelRc::new(VecModel::from(vec![SharedString::from("시스템 기본"), "MacBook Pro 마이크".into(), "외장 마이크".into()])));
+        ui.set_mic_index(1);
+        ui.set_settings_open(true);
+        ui.show().unwrap();
+        let saved = Rc::new(Cell::new(-1));
+        ui.on_save_settings({
+            let saved = saved.clone();
+            move |_, mic| saved.set(mic)
+        });
+
+        // 마이크 목록이 맨 위라서 첫 Tab 으로 간다. 아래 화살표로 다음 마이크를 고른다.
+        send_key(&ui, Key::Tab);
+        send_key(&ui, Key::DownArrow);
+        assert_eq!(ui.get_mic_index(), 2, "키보드로 마이크를 바꿀 수 있어야 한다");
+
+        let save = ElementHandle::find_by_accessible_label(&ui, "저장").next().expect("저장 버튼");
+        let (p, size) = (save.absolute_position(), save.size());
+        send_mouse_click(&ui, p.x + size.width / 2.0, p.y + size.height / 2.0);
+        assert_eq!(saved.get(), 2, "고른 마이크 번호가 저장으로 넘어가야 한다");
     }
 
     /// 그림만 있는 버튼도 화면 낭독기가 읽을 이름이 있고, 좁은 창에서도 받아쓴 글 자리가 남아야 한다.

@@ -1,4 +1,4 @@
-import { ListView, ScrollView, Palette } from "std-widgets.slint";
+import { ListView, ScrollView, Palette, ComboBox } from "std-widgets.slint";
 
 export struct RecordItem {
     id: string,
@@ -585,7 +585,10 @@ export component AppWindow inherits Window {
     callback copy-transcript();
     callback copy-summary();
     callback open-settings();
-    callback save-settings(api-key: string);
+    // 설정 창의 마이크 목록과 고른 번호. 0 번은 시스템 기본.
+    in property <[string]> mics;
+    in-out property <int> mic-index;
+    callback save-settings(api-key: string, mic: int);
     callback claude-login();
     callback claude-check();
     callback dismiss-status();
@@ -1462,6 +1465,21 @@ export component AppWindow inherits Window {
                 }
 
                 Text {
+                    text: "마이크";
+                    color: Theme.secondary;
+                }
+
+                mic := ComboBox {
+                    model: root.mics;
+                    current-index <=> root.mic-index;
+                    accessible-label: "마이크";
+                }
+
+                Rectangle {
+                    height: 6px;
+                }
+
+                Text {
                     text: "Soniox API 키 (실시간 받아쓰기)";
                     color: Theme.secondary;
                 }
@@ -1471,7 +1489,7 @@ export component AppWindow inherits Window {
                     placeholder: "console.soniox.com 에서 발급한 키";
                     input-type: InputType.password;
                     accepted => {
-                        root.save-settings(self.text);
+                        root.save-settings(self.text, mic.current-index);
                     }
                 }
 
@@ -1534,7 +1552,7 @@ export component AppWindow inherits Window {
                         fill: Theme.accent-fill;
                         ink: white;
                         clicked => {
-                            root.save-settings(key.text);
+                            root.save-settings(key.text, mic.current-index);
                         }
                     }
                 }

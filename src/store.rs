@@ -49,6 +49,9 @@ impl Line {
 pub struct Config {
     #[serde(default)]
     pub soniox_api_key: String,
+    /// 녹음할 마이크의 이름. 비어 있으면 시스템 기본 마이크.
+    #[serde(default)]
+    pub mic: String,
 }
 
 fn root() -> PathBuf {
