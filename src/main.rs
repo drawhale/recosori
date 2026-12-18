@@ -182,6 +182,12 @@ fn on_ui(f: impl FnOnce(&mut App) + Send + 'static) {
     let _ = slint::invoke_from_event_loop(move || app(f));
 }
 
+/// 목록에서 `id` 를 지운 뒤 고를 기록: 바로 아래 항목. 맨 아래였으면 None.
+fn next_after_delete(records: &[(String, Meta)], id: &str) -> Option<String> {
+    let row = records.iter().position(|(i, _)| i == id)?;
+    records.get(row + 1).map(|(i, _)| i.clone())
+}
+
 /// 로그 항목에 값 하나를 더한다.
 fn log_with(mut fields: serde_json::Value, key: &str, value: &str) -> serde_json::Value {
     fields[key] = json!(value);
@@ -341,7 +347,7 @@ impl App {
         let (stats, total_ms) = doc.stats(open, total_ms);
         // 행을 제자리에서 고친다. 통째로 바꾸면 이름을 고치던 입력 칸이 사라진다.
         for (row, stat) in stats.iter().enumerate() {
-            let parts: Vec<Part> = stat.parts.iter().map(|&(start, len)| Part { start, len }).collect();
+            let parts: Vec<Part> = stat.parts.iter().map(|&(start, len, strength)| Part { start, len, strength }).collect();
             let speaker = Speaker {
                 name: meta.speakers.get(&stat.key).cloned().unwrap_or_else(|| format!("화자 {}", stat.key)).into(),
                 key: stat.key.as_str().into(),
@@ -660,9 +666,11 @@ impl App {
             self.open_player(&id, false);
             return self.ui.set_status(format!("삭제하지 못했습니다: {e}").into());
         }
+        let next = next_after_delete(&self.records, &id);
         self.records.retain(|(i, _)| *i != id);
         self.show_records();
-        self.select("");
+        // 지운 항목 바로 아래 기록을 고른다. 아래에 없으면 빈 화면.
+        self.select(next.as_deref().unwrap_or(""));
     }
 
     fn summarize(&mut self) {
@@ -1134,6 +1142,46 @@ mod ui_tests {
         assert!(play.absolute_position().x < time.absolute_position().x, "재생 버튼은 시각 앞에 있다");
     }
 
+    /// AI 요약 영역의 왼쪽 경계를 끌면 너비가 바뀌고, 받아쓴 글 자리는 250px 이상 남아야 한다.
+    #[test]
+    fn summary_panel_resizes_by_dragging_left_border() {
+        use i_slint_backend_testing::ElementHandle;
+        i_slint_backend_testing::init_no_event_loop();
+        let ui = AppWindow::new().unwrap();
+        ui.window().set_size(slint::LogicalSize::new(1080.0, 720.0));
+        ui.set_selected_id("a".into());
+        ui.set_summary("요약".into());
+        ui.show().unwrap();
+        // "AI 요약" 은 머리글 버튼과 패널 제목 둘인데, 아래쪽이 패널 제목이다. 패널 왼쪽 끝은 제목보다 16px 왼쪽.
+        let panel_left = |ui: &AppWindow| {
+            let title = ElementHandle::find_by_accessible_label(ui, "AI 요약")
+                .max_by(|a, b| a.absolute_position().y.total_cmp(&b.absolute_position().y))
+                .unwrap();
+            title.absolute_position().x - 16.0
+        };
+        let drag = |ui: &AppWindow, from: f32, to: f32| {
+            let button = PointerEventButton::Left;
+            let at = |x: f32| slint::LogicalPosition::new(x, 400.0);
+            ui.window().dispatch_event(WindowEvent::PointerMoved { position: at(from) });
+            ui.window().dispatch_event(WindowEvent::PointerPressed { position: at(from), button });
+            for step in 1..=10 {
+                ui.window().dispatch_event(WindowEvent::PointerMoved { position: at(from + (to - from) * step as f32 / 10.0) });
+            }
+            ui.window().dispatch_event(WindowEvent::PointerReleased { position: at(to), button });
+        };
+
+        let before = panel_left(&ui);
+        drag(&ui, before + 2.0, before - 98.0);
+        let after = panel_left(&ui);
+        assert!((before - after - 100.0).abs() < 2.0, "왼쪽으로 100px 끌면 100px 넓어진다: {before} → {after}");
+
+        drag(&ui, after + 2.0, 0.0);
+        assert!(panel_left(&ui) - 264.0 >= 249.0, "아무리 끌어도 받아쓴 글 자리는 250px 남는다: {}", panel_left(&ui) - 264.0);
+
+        ui.set_summary_width(0.0);
+        assert!((panel_left(&ui) - before).abs() < 1.0, "0 이면 자동 너비로 돌아간다");
+    }
+
     /// 설정 창에서 고른 마이크 번호가 저장으로 넘어가야 한다.
     #[test]
     fn settings_saves_chosen_mic() {
@@ -1326,5 +1374,19 @@ mod ui_tests {
         open_more("셋째");
         choose("삭제");
         assert!(!ui.get_confirm_delete(), "녹음 중인 기록은 지울 수 없다");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_selects_the_record_below() {
+        let records: Vec<(String, Meta)> = ["c", "b", "a"].iter().map(|id| (id.to_string(), Meta::default())).collect();
+        assert_eq!(next_after_delete(&records, "c").as_deref(), Some("b"), "맨 위를 지우면 그 아래");
+        assert_eq!(next_after_delete(&records, "b").as_deref(), Some("a"), "가운데를 지우면 그 아래");
+        assert_eq!(next_after_delete(&records, "a"), None, "맨 아래를 지우면 빈 화면");
+        assert_eq!(next_after_delete(&records[..1], "c"), None, "하나뿐이면 빈 화면");
     }
 }

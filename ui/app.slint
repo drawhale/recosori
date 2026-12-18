@@ -24,6 +24,8 @@ export struct Line {
 export struct Part {
     start: float,
     len: float,
+    // 그 구간에서 말한 시간의 비율(0..1]. 진하기로 보인다.
+    strength: float,
 }
 
 export struct Speaker {
@@ -593,6 +595,8 @@ export component AppWindow inherits Window {
     in property <string> play-pos-text: "00:00";
     in property <string> play-len-text: "00:00";
     callback toggle-play();
+    // 사용자가 왼쪽 경계를 끌어 정한 AI 요약 영역 너비. 0 이면 창 크기에 따라 정한다.
+    in-out property <length> summary-width: 0px;
     // 원본을 재생할 수 있다 (녹음 중인 기록은 아니다).
     out property <bool> can-play: root.has-audio && !root.viewing-live;
     // 화자 패널(타임라인)을 보인다.
@@ -1233,10 +1237,12 @@ export component AppWindow inherits Window {
                                 background: Theme.control;
                                 clip: true;
 
+                                // 많이 말한 곳일수록 진하다. 짧게 말한 곳도 보이도록 가장 옅어도 15%.
                                 for part in sp.parts: Rectangle {
                                     x: part.start * parent.width;
                                     width: max(2px, part.len * parent.width);
                                     background: Theme.speaker(i);
+                                    opacity: 0.15 + 0.85 * part.strength;
                                 }
                             }
                         }
@@ -1412,9 +1418,11 @@ export component AppWindow inherits Window {
                         }
                     }
 
-                    if root.summary != "" || root.summarizing: Rectangle {
-                        // 창이 좁으면 요약을 줄여 받아쓴 글 자리를 남긴다.
-                        width: clamp((root.width - 264px) * 0.42, 220px, 380px);
+                    if root.summary != "" || root.summarizing: summary-panel := Rectangle {
+                        // 정하지 않았으면 창 크기에 따른다. 어느 쪽이든 받아쓴 글 자리는 250px 이상 남긴다.
+                        property <length> auto-width: clamp((root.width - 264px) * 0.42, 220px, 380px);
+                        property <length> widest: max(220px, root.width - 264px - 250px);
+                        width: clamp(root.summary-width > 0 ? root.summary-width : self.auto-width, 220px, self.widest);
                         background: Theme.sidebar;
 
                         VerticalLayout {
@@ -1460,6 +1468,28 @@ export component AppWindow inherits Window {
                                     font-size: root.text-size - 1px;
                                     color: root.summary == "" ? Theme.secondary : Theme.label;
                                 }
+                            }
+                        }
+
+                        // 왼쪽 경계: 끌어서 너비를 바꾸고, 두 번 누르면 자동 너비로 돌아간다.
+                        Rectangle {
+                            x: 0;
+                            width: 1px;
+                            background: resize.has-hover || resize.pressed ? Theme.accent : Theme.separator;
+                        }
+
+                        resize := TouchArea {
+                            x: 0;
+                            width: 6px;
+                            enabled: !Ui.modal;
+                            mouse-cursor: ew-resize;
+                            moved => {
+                                if self.pressed {
+                                    root.summary-width = clamp(summary-panel.width - (self.mouse-x - self.pressed-x), 220px, summary-panel.widest);
+                                }
+                            }
+                            double-clicked => {
+                                root.summary-width = 0px;
                             }
                         }
                     }
