@@ -199,6 +199,16 @@ fn clock(secs: u64) -> String {
     if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
 }
 
+/// 기록 머리글의 "일시 · 길이".
+fn meta_line(meta: &Meta) -> String {
+    format!("{} · {}", date(meta.created, "%Y-%m-%d %H:%M"), clock(meta.duration_secs))
+}
+
+/// 요약 복사에 쓰는 글: 제목, 일시 · 길이, 빈 줄, 요약.
+fn summary_clip(meta: &Meta, summary: &str) -> String {
+    format!("{}\n{}\n\n{}", meta.title, meta_line(meta), summary.trim_end())
+}
+
 fn date(created: i64, format: &str) -> String {
     Local.timestamp_opt(created, 0).single().map(|t| t.format(format).to_string()).unwrap_or_default()
 }
@@ -223,8 +233,7 @@ impl App {
     }
 
     fn show_meta(&self, meta: &Meta) {
-        let text = format!("{} · {}", date(meta.created, "%Y-%m-%d %H:%M"), clock(meta.duration_secs));
-        self.ui.set_record_meta(text.into());
+        self.ui.set_record_meta(meta_line(meta).into());
     }
 
     fn select(&mut self, id: &str) {
@@ -722,6 +731,12 @@ impl App {
         self.copy(self.transcript_text(false));
     }
 
+    /// 요약 앞에 제목과 일시를 붙여 복사한다. 다른 곳에 붙여 넣어도 어느 회의인지 알 수 있게.
+    fn copy_summary(&self) {
+        let Some((_, meta)) = self.records.iter().find(|(id, _)| *id == self.selected) else { return };
+        self.copy(summary_clip(meta, &self.ui.get_summary()));
+    }
+
     fn open_settings(&mut self) {
         self.ui.set_api_key(self.config.soniox_api_key.as_str().into());
         // 설정한 마이크가 지금 연결되어 있지 않아도 목록에 남겨, 저장할 때 지워지지 않게 한다.
@@ -809,7 +824,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_toggle_play(|| app(|a| a.toggle_play()));
     ui.on_seek(|secs| app(|a| a.seek((secs.max(0.0) * 1000.0) as u64)));
     ui.on_play_from(|ms| app(|a| a.play_from(ms.max(0) as u64)));
-    ui.on_copy_summary(|| app(|a| a.copy(a.ui.get_summary().into())));
+    ui.on_copy_summary(|| app(|a| a.copy_summary()));
     ui.on_open_settings(|| app(|a| a.open_settings()));
     ui.on_save_settings(|key, mic| app(|a| a.save_settings(&key, mic)));
     ui.on_claude_check(|| app(|a| a.check_claude()));
@@ -1388,5 +1403,12 @@ mod tests {
         assert_eq!(next_after_delete(&records, "b").as_deref(), Some("a"), "가운데를 지우면 그 아래");
         assert_eq!(next_after_delete(&records, "a"), None, "맨 아래를 지우면 빈 화면");
         assert_eq!(next_after_delete(&records[..1], "c"), None, "하나뿐이면 빈 화면");
+    }
+
+    #[test]
+    fn summary_copy_starts_with_title_and_time() {
+        let created = Local.with_ymd_and_hms(2026, 12, 18, 11, 4, 0).unwrap().timestamp();
+        let meta = Meta { title: "주간 회의".into(), created, duration_secs: 8276, ..Meta::default() };
+        assert_eq!(summary_clip(&meta, "■ 결정 사항\n- 배포는 금요일\n"), "주간 회의\n2026-12-18 11:04 · 2:17:56\n\n■ 결정 사항\n- 배포는 금요일");
     }
 }
