@@ -8,7 +8,7 @@ use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, Sample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, Sample, SampleFormat, SizedSample};
 use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -269,9 +269,18 @@ where
                     gate.send(std::mem::replace(&mut buf, rest));
                 }
             },
-            move |e| {
-                log::error("mic_stream_error", json!({ "error": e.to_string() }));
-                failed.store(true, Ordering::Relaxed);
+            move |e: cpal::Error| {
+                // 소리가 잠깐 튀거나(Xrun), 실시간 우선순위를 못 받았거나, 장치가 자동으로 바뀐 것은
+                // 녹음을 이어 갈 수 있다. 첫 녹음을 시작할 때 Xrun 이 한 번 나는데, 이걸로 녹음을 끊으면 안 된다.
+                match e.kind() {
+                    ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged => {
+                        log::warn("mic_stream_glitch", json!({ "error": e.to_string() }));
+                    }
+                    _ => {
+                        log::error("mic_stream_error", json!({ "error": e.to_string() }));
+                        failed.store(true, Ordering::Relaxed);
+                    }
+                }
             },
             None,
         )
